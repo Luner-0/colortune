@@ -27,6 +27,10 @@ extern "system" {
 extern "system" {
     fn RegGetValueW(key: isize, sub: *const u16, val: *const u16, flags: u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> i32;
 }
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(hwnd: isize, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
+}
 #[link(name = "kernel32")]
 extern "system" {
     fn AttachConsole(pid: u32) -> i32;
@@ -190,6 +194,52 @@ fn save_profiles(p: &[Profile]) -> Result<(), String> {
         .map_err(|e| format!("could not save profiles: {e}"))
 }
 
+const ICM_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM";
+// (min, max, unit, decimals) for brightness, contrast, gamma
+const SLIDERS: [(f64, f64, &str, usize); 3] = [(0.0, 100.0, "%", 0), (0.0, 100.0, "%", 0), (0.30, 2.80, "", 2)];
+
+/// How far each ramp entry may stray from normal, in 1/256 steps. Windows' default is 128;
+/// the GdiIcmGammaRange registry value changes it, and 256 means no limit.
+fn gamma_limit() -> u32 {
+    let (mut v, mut len) = (0u32, 4u32);
+    let r = unsafe {
+        RegGetValueW(HKLM, wide(ICM_KEY).as_ptr(), wide("GdiIcmGammaRange").as_ptr(), 0x10, null_mut(), &mut v as *mut u32 as *mut u8, &mut len)
+    };
+    if r == 0 { v.min(256) } else { 128 }
+}
+
+/// Measured on Windows 11: entry `v` at index `i` is accepted iff |(v >> 8) - i| <= limit.
+fn within_limit(c: &[u16; 256], limit: u32) -> bool {
+    limit >= 256 || c.iter().enumerate().all(|(i, &v)| ((v >> 8) as i32 - i as i32).unsigned_abs() <= limit)
+}
+
+fn allowed(v: [f64; 3], limit: u32) -> bool {
+    within_limit(&curve(v[0], v[1], v[2]), limit)
+}
+
+/// The stretch of slider `k` around its current value that Windows accepts, given the other two.
+fn slider_range(v: [f64; 3], k: usize, limit: u32) -> (f64, f64) {
+    let (lo, hi, _, dec) = SLIDERS[k];
+    if !allowed(v, limit) { return (lo, hi) } // already outside (e.g. limit just restored): don't trap the slider
+    let step = 10f64.powi(-(dec as i32));
+    let ok = |x: f64| { let mut t = v; t[k] = x; allowed(t, limit) };
+    let (mut a, mut b) = (v[k], v[k]);
+    while a - step >= lo - 1e-9 && ok(a - step) { a -= step }
+    while b + step <= hi + 1e-9 && ok(b + step) { b += step }
+    (a.max(lo), b.min(hi))
+}
+
+/// Runs reg.exe elevated (Windows shows its admin prompt) to set or remove GdiIcmGammaRange.
+fn set_limit_lifted(lift: bool) -> Result<(), String> {
+    let params = if lift {
+        format!(r#"add "HKLM\{ICM_KEY}" /v GdiIcmGammaRange /t REG_DWORD /d 256 /f"#)
+    } else {
+        format!(r#"delete "HKLM\{ICM_KEY}" /v GdiIcmGammaRange /f"#)
+    };
+    let r = unsafe { ShellExecuteW(0, wide("runas").as_ptr(), wide("reg.exe").as_ptr(), wide(&params).as_ptr(), null(), 0) };
+    if r > 32 { Ok(()) } else { Err("Admin permission wasn't given, so the Windows limit is unchanged.".into()) }
+}
+
 fn ramp_of(v: &Settings) -> Ramp {
     std::array::from_fn(|ch| curve(v[ch][0], v[ch][1], v[ch][2]))
 }
@@ -307,22 +357,46 @@ impl eframe::App for Gui {
             let mut v = self.vals[self.sel][targets[0]]; // "All" shows red's values
             let mut changed = false;
             let mut reset = false;
+            let mut lift = None;
+            let limit = gamma_limit();
+            // Each slider stops where Windows would start rejecting, given the other two.
+            let ranges: [(f64, f64); 3] = std::array::from_fn(|k| slider_range(v, k, limit));
             section(ui, "2   Colour enhancements", |ui| {
-                egui::Grid::new("adjust").num_columns(2).spacing([24.0, 12.0]).show(ui, |ui| {
+                egui::Grid::new("adjust").num_columns(3).spacing([24.0, 12.0]).show(ui, |ui| {
                     ui.label("Colour channel");
                     ComboBox::from_id_salt("channel").width(170.0).selected_text(CHANNELS[self.channel]).show_ui(ui, |ui| {
                         for (i, name) in CHANNELS.iter().enumerate() { ui.selectable_value(&mut self.channel, i, *name); }
                     });
                     ui.end_row();
-                    ui.label("Brightness");
-                    changed |= ui.add(Slider::new(&mut v[0], 0.0..=100.0).suffix("%").fixed_decimals(0)).changed();
-                    ui.end_row();
-                    ui.label("Contrast");
-                    changed |= ui.add(Slider::new(&mut v[1], 0.0..=100.0).suffix("%").fixed_decimals(0)).changed();
-                    ui.end_row();
-                    ui.label("Gamma");
-                    changed |= ui.add(Slider::new(&mut v[2], 0.30..=2.80).fixed_decimals(2)).changed();
-                    ui.end_row();
+                    for (k, name) in ["Brightness", "Contrast", "Gamma"].into_iter().enumerate() {
+                        let (lo, hi, unit, dec) = SLIDERS[k];
+                        ui.label(name);
+                        let slider = Slider::new(&mut v[k], lo..=hi).suffix(unit).fixed_decimals(dec);
+                        if ui.add(slider).changed() {
+                            v[k] = v[k].clamp(ranges[k].0, ranges[k].1);
+                            changed = true;
+                        }
+                        let (a, b) = ranges[k];
+                        if a > lo + 1e-6 || b < hi - 1e-6 {
+                            ui.label(RichText::new(format!("Windows limit {a:.dec$}–{b:.dec$}{unit}")).color(Color32::from_gray(130)).size(12.5))
+                                .on_hover_text("Windows blocks values past this point. Remove the limit below to go further.");
+                        }
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let grey = |t: &str| RichText::new(t).color(Color32::from_gray(130)).size(12.5);
+                    if limit >= 256 {
+                        ui.label(grey("Windows limit is off. If extreme values are still blocked, restart Windows."));
+                        if ui.button("Restore limit").on_hover_text("Asks for admin permission, then removes GdiIcmGammaRange.").clicked() { lift = Some(false) }
+                    } else {
+                        ui.label(grey("Windows stops extreme values."));
+                        if ui.button("Remove limit (admin)")
+                            .on_hover_text("Asks for admin permission, then sets GdiIcmGammaRange = 256. Any app can then push your \
+                                            screen to extremes (even fully black). May need a Windows restart to take effect.")
+                            .clicked() { lift = Some(true) }
+                    }
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -378,9 +452,13 @@ impl eframe::App for Gui {
             } else if let Some(i) = delete {
                 self.profiles.remove(i);
                 Some(save_profiles(&self.profiles))
+            } else if let Some(on) = lift {
+                Some(set_limit_lifted(on))
             } else {
                 None
             };
+            // the elevated reg.exe finishes in the background; re-read the limit shortly after
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
             if let Some(r) = result {
                 // Rejected: snap the sliders back to what's really on screen, so they never show (or save) values Windows refused.
                 if r.is_err() { self.vals[self.sel] = before }
@@ -489,6 +567,22 @@ fn profiles_round_trip_and_reject_bad_lines() {
     let p = vec![("Night mode".to_string(), [[40.0, 55.0, 0.9], [45.0, 50.0, 1.0], [30.0, 50.0, 1.2]])];
     assert_eq!(parse_profiles(&format_profiles(&p)), p);
     assert!(parse_profiles("bad\t1 2 3\nzero gamma\t50 50 0 50 50 1 50 50 1\nno tab").is_empty());
+}
+
+#[test]
+fn windows_limit_matches_measurements() {
+    let id: [u16; 256] = std::array::from_fn(|i| i as u16 * 257);
+    let with = |i: usize, v: u16| { let mut c = id; c[i] = v; c };
+    // measured edges at the default limit (128)
+    assert!(within_limit(&with(0, 33023), 128) && !within_limit(&with(0, 33024), 128));
+    assert!(within_limit(&with(255, 32512), 128) && !within_limit(&with(255, 32511), 128));
+    // measured profiles: the "eye cancer" one was rejected, the rest accepted
+    assert!(!allowed([70.0, 50.0, 2.8], 128));
+    assert!(allowed([60.0, 50.0, 1.5], 128) && allowed([50.0, 50.0, 2.8], 128) && allowed([70.0, 50.0, 1.0], 128));
+    assert!(allowed([70.0, 50.0, 2.8], 256)); // limit lifted
+    // at brightness 70 the gamma slider stops short of 2.80, but includes 1.00
+    let (lo, hi) = slider_range([70.0, 50.0, 1.0], 2, 128);
+    assert!(lo <= 1.0 && hi > 1.0 && hi < 2.8 && allowed([70.0, 50.0, hi], 128) && !allowed([70.0, 50.0, hi + 0.01], 128));
 }
 
 #[test]
