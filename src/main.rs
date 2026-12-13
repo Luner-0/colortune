@@ -4,6 +4,8 @@
 use eframe::egui::{self, vec2, Align2, Color32, ComboBox, FontId, Frame, Rect, RichText, Sense, Slider, Stroke, StrokeKind, Ui};
 use std::{env, process::exit, ptr::{null, null_mut}, sync::{Arc, Mutex}, time::Duration};
 
+mod icon;
+
 #[repr(C)]
 #[derive(Clone)]
 struct DisplayDevice { cb: u32, name: [u16; 32], string: [u16; 128], flags: u32, id: [u16; 128], key: [u16; 128] }
@@ -406,7 +408,8 @@ fn main() {
             profiles: load_profiles(), new_name: String::new(), error: String::new(),
         };
         let opts = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([600.0, 720.0]),
+            viewport: egui::ViewportBuilder::default().with_inner_size([600.0, 720.0])
+                .with_icon(Arc::new(egui::IconData { rgba: icon::icon_rgba(64), width: 64, height: 64 })),
             ..Default::default()
         };
         eframe::run_native("ColorTune", opts, Box::new(|cc| {
