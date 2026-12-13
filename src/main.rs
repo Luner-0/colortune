@@ -2,9 +2,10 @@
 // applied through the Windows gamma ramp (same mechanism the control panel uses).
 #![windows_subsystem = "windows"] // no console window; the CLI re-attaches to the terminal it was started from
 use eframe::egui::{self, vec2, Align2, Color32, ComboBox, FontId, Frame, Rect, RichText, Sense, Slider, Stroke, StrokeKind, Ui};
-use std::{env, process::exit, ptr::{null, null_mut}};
+use std::{env, process::exit, ptr::{null, null_mut}, sync::{Arc, Mutex}, time::Duration};
 
 #[repr(C)]
+#[derive(Clone)]
 struct DisplayDevice { cb: u32, name: [u16; 32], string: [u16; 128], flags: u32, id: [u16; 128], key: [u16; 128] }
 
 type Ramp = [[u16; 256]; 3];
@@ -187,7 +188,49 @@ fn save_profiles(p: &[Profile]) -> Result<(), String> {
         .map_err(|e| format!("could not save profiles: {e}"))
 }
 
+fn ramp_of(v: &Settings) -> Ramp {
+    std::array::from_fn(|ch| curve(v[ch][0], v[ch][1], v[ch][2]))
+}
+
+/// More than 1/256 off anywhere means something else replaced our ramp.
+fn ramp_differs(a: &Ramp, b: &Ramp) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| x.abs_diff(*y) > 256)
+}
+
+fn current_ramp(display: &DisplayDevice) -> Option<Ramp> {
+    unsafe {
+        let dc = CreateDCW(display.name.as_ptr(), display.name.as_ptr(), null(), null());
+        if dc == 0 { return None }
+        let mut ramp: Ramp = [[0; 256]; 3];
+        let ok = GetDeviceGammaRamp(dc, &mut ramp);
+        DeleteDC(dc);
+        (ok != 0).then_some(ramp)
+    }
+}
+
+/// (keep applied?, settings per display), shared between the window and the watcher thread.
+type Shared = Arc<Mutex<(bool, Vec<Settings>)>>;
+
+/// Games in exclusive fullscreen reset the gamma ramp when they switch display mode.
+/// Every second, put back any display whose settings were changed from the defaults.
+// ponytail: 1 s polling, a few cheap GDI calls per display; an event hook would need far more code
+fn keep_applied(displays: Vec<DisplayDevice>, shared: Shared) {
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let (on, vals) = shared.lock().unwrap().clone();
+        if !on { continue }
+        for (d, v) in displays.iter().zip(&vals) {
+            if *v == [DEFAULT; 3] { continue } // untouched displays are left alone
+            if current_ramp(d).is_some_and(|have| ramp_differs(&have, &ramp_of(v))) {
+                let _ = apply_all(d, v); // rejected? try again next second
+            }
+        }
+    }
+}
+
 struct Gui {
+    keep: bool,
+    shared: Shared,
     displays: Vec<Monitor>,
     sel: usize,
     channel: usize,      // index into CHANNELS
@@ -233,6 +276,8 @@ fn monitor_card(ui: &mut Ui, m: &Monitor, label: &str, selected: bool) -> bool {
 
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        // vals only ever hold what Windows accepted (rejections snap back), so the watcher enforces real settings
+        *self.shared.lock().unwrap() = (self.keep, self.vals.clone());
         egui::CentralPanel::default().frame(Frame::new().fill(Color32::from_gray(20)).inner_margin(18)).show(ui, |ui| {
           egui::ScrollArea::vertical().show(ui, |ui| {
             ui.label(RichText::new("Adjust Desktop Colour Settings").size(24.0).strong().color(Color32::WHITE));
@@ -278,7 +323,12 @@ impl eframe::App for Gui {
                     ui.end_row();
                 });
                 ui.add_space(6.0);
-                reset = ui.button("Restore Defaults").clicked();
+                ui.horizontal(|ui| {
+                    reset = ui.button("Restore Defaults").clicked();
+                    ui.add_space(12.0);
+                    ui.checkbox(&mut self.keep, "Keep applied")
+                        .on_hover_text("Puts your settings back if a fullscreen game resets them. Works while ColorTune is open (minimised is fine).");
+                });
             });
             ui.add_space(10.0);
 
@@ -347,7 +397,11 @@ fn main() {
 
     if cmd.is_empty() {
         if list.is_empty() { fail("no displays found") }
+        let shared: Shared = Arc::new(Mutex::new((true, vec![[DEFAULT; 3]; list.len()])));
+        let (devs, s) = (list.iter().map(|m| m.dev.clone()).collect(), shared.clone());
+        std::thread::spawn(move || keep_applied(devs, s));
         let gui = Gui {
+            keep: true, shared,
             vals: vec![[DEFAULT; 3]; list.len()], displays: list, sel: 0, channel: 0,
             profiles: load_profiles(), new_name: String::new(), error: String::new(),
         };
@@ -432,6 +486,16 @@ fn profiles_round_trip_and_reject_bad_lines() {
     let p = vec![("Night mode".to_string(), [[40.0, 55.0, 0.9], [45.0, 50.0, 1.0], [30.0, 50.0, 1.2]])];
     assert_eq!(parse_profiles(&format_profiles(&p)), p);
     assert!(parse_profiles("bad\t1 2 3\nzero gamma\t50 50 0 50 50 1 50 50 1\nno tab").is_empty());
+}
+
+#[test]
+fn detects_reset_ramp_but_not_rounding() {
+    let mine = ramp_of(&[[60.0, 50.0, 1.4]; 3]);
+    let reset = ramp_of(&[DEFAULT; 3]);
+    assert!(ramp_differs(&mine, &reset));
+    let mut rounded = mine;
+    rounded[1][100] = rounded[1][100].saturating_add(200); // driver rounding on read-back
+    assert!(!ramp_differs(&mine, &rounded));
 }
 
 #[test]
