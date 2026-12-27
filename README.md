@@ -26,7 +26,7 @@ The exe is written to `target\release\colortune.exe`.
 
 **Keep applied** (on by default) checks every second and puts your settings back if something, such as a fullscreen game, resets them. It only works while ColorTune is open; minimised is fine.
 
-The sliders always start at the defaults when ColorTune opens, even if a display is already adjusted. Apply a profile to get your settings back.
+When ColorTune opens, the sliders start at the display's current colours. If another program or a calibration profile set colours the sliders can't match, the window says so, and moving a slider replaces them.
 
 ## Command line
 
@@ -35,6 +35,7 @@ colortune            (opens the window)
 colortune list
 colortune set <display> [--channel all|red|green|blue] [--brightness 0-100] [--contrast 0-100] [--gamma 0.30-2.80]
 colortune reset <display>
+colortune primary <display>
 colortune apply <profile> <display>
 ```
 
@@ -47,6 +48,7 @@ colortune apply <profile> <display>
 
 - The defaults are brightness 50, contrast 50 and gamma 1.00. `set` uses them for any option you leave out, rather than keeping the current value.
 - With `--channel`, the other channels are left as they are.
+- `primary` makes that display the main one.
 - Profiles are created in the window, and their names are case-sensitive here.
 - Commands apply once. **Keep applied** is only available in the window.
 

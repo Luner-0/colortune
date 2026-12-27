@@ -1,53 +1,34 @@
 // Desktop colour settings: brightness / contrast / gamma per display and channel,
 // applied through the Windows gamma ramp (same mechanism the control panel uses).
 #![windows_subsystem = "windows"] // no console window; the CLI re-attaches to the terminal it was started from
-use eframe::egui::{self, vec2, Align2, Color32, ComboBox, FontId, Frame, Rect, RichText, Sense, Slider, Stroke, StrokeKind, Ui};
-use std::{env, process::exit, ptr::{null, null_mut}, sync::{Arc, Mutex}, time::Duration};
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Button, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout, Margin, Rect,
+    RichText, Sense, Slider, Stroke, StrokeKind, Ui,
+};
+use std::{collections::HashMap, env, process::exit, ptr::{null, null_mut}, sync::{Arc, Mutex}, time::Duration};
 
 mod icon;
-
-#[repr(C)]
-#[derive(Clone)]
-struct DisplayDevice { cb: u32, name: [u16; 32], string: [u16; 128], flags: u32, id: [u16; 128], key: [u16; 128] }
-
-type Ramp = [[u16; 256]; 3];
-
-#[link(name = "user32")]
-extern "system" {
-    fn EnumDisplayDevicesW(dev: *const u16, i: u32, dd: *mut DisplayDevice, flags: u32) -> i32;
-}
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateDCW(drv: *const u16, dev: *const u16, out: *const u16, init: *const u8) -> isize;
-    fn DeleteDC(dc: isize) -> i32;
-    fn GetDeviceGammaRamp(dc: isize, ramp: *mut Ramp) -> i32;
-    fn SetDeviceGammaRamp(dc: isize, ramp: *const Ramp) -> i32;
-}
-#[link(name = "advapi32")]
-extern "system" {
-    fn RegGetValueW(key: isize, sub: *const u16, val: *const u16, flags: u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> i32;
-}
-#[link(name = "shell32")]
-extern "system" {
-    fn ShellExecuteW(hwnd: isize, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
-}
-#[link(name = "kernel32")]
-extern "system" {
-    fn AttachConsole(pid: u32) -> i32;
-}
+mod win;
+use win::*;
 
 const HKLM: isize = 0x8000_0002u32 as i32 as isize;
-const ACCENT: Color32 = Color32::from_rgb(120, 190, 60);
 
 const USAGE: &str = "usage:
   colortune            (opens the window)
   colortune list
   colortune set <display> [--channel all|red|green|blue] [--brightness 0-100] [--contrast 0-100] [--gamma 0.30-2.80]
   colortune reset <display>
+  colortune primary <display>           (makes it the main display)
   colortune apply <profile> <display>   (profiles are saved from the window)
 defaults: brightness 50, contrast 50, gamma 1.00";
 
-struct Monitor { dev: DisplayDevice, brand: String, model: String }
+/// `id` is the monitor's own interface path, so it still matches after a replug; `dev.name` (\\.\DISPLAY1) may not.
+#[derive(Clone)]
+struct Monitor { dev: DisplayDevice, id: String, brand: String, model: String, primary: bool }
+
+impl PartialEq for Monitor {
+    fn eq(&self, o: &Self) -> bool { self.id == o.id && self.dev.name == o.dev.name && self.primary == o.primary }
+}
 
 fn device(parent: *const u16, i: u32, flags: u32) -> Option<DisplayDevice> {
     let mut dd: DisplayDevice = unsafe { std::mem::zeroed() };
@@ -101,13 +82,47 @@ fn displays() -> Vec<Monitor> {
         .map_while(|i| device(null(), i, 0))
         .filter(|d| d.flags & 1 != 0) // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP
         .map(|dev| {
-            let (brand, model) = device(dev.name.as_ptr(), 0, 1) // EDD_GET_DEVICE_INTERFACE_NAME
-                .and_then(|m| read_edid(&wstr(&m.id)))
-                .and_then(|e| parse_edid(&e))
-                .unwrap_or_else(|| (String::new(), "Unknown monitor".into()));
-            Monitor { dev, brand, model }
+            let id = device(dev.name.as_ptr(), 0, 1).map(|m| wstr(&m.id)).unwrap_or_default(); // EDD_GET_DEVICE_INTERFACE_NAME
+            let (brand, model) = read_edid(&id).and_then(|e| parse_edid(&e)).unwrap_or_else(|| (String::new(), "Unknown monitor".into()));
+            let id = if id.is_empty() { wstr(&dev.name) } else { id };
+            Monitor { id, brand, model, primary: dev.flags & 4 != 0, dev } // DISPLAY_DEVICE_PRIMARY_DEVICE
         })
         .collect()
+}
+
+/// Windows calls whichever display sits at (0, 0) the main one, so shift the whole layout to put `target` there.
+fn layout_with_primary(at: &[(i32, i32)], target: usize) -> Vec<(i32, i32)> {
+    let (ox, oy) = at[target];
+    at.iter().map(|&(x, y)| (x - ox, y - oy)).collect()
+}
+
+fn set_primary(target: &DisplayDevice) -> Result<(), String> {
+    const FAILED: &str = "Windows couldn't change the main display.";
+    let mut modes: Vec<(DisplayDevice, DevMode)> = Vec::new();
+    for m in displays() {
+        let mut dm: DevMode = unsafe { std::mem::zeroed() };
+        dm.size = std::mem::size_of::<DevMode>() as u16;
+        // u32::MAX = ENUM_CURRENT_SETTINGS
+        if unsafe { EnumDisplaySettingsExW(m.dev.name.as_ptr(), u32::MAX, &mut dm, 0) } == 0 { return Err(FAILED.into()) }
+        dm.fields = 0x20; // DM_POSITION: leave resolution and refresh rate alone
+        modes.push((m.dev, dm));
+    }
+    let t = modes.iter().position(|(d, _)| d.name == target.name).ok_or("That display isn't connected any more.")?;
+    let old: Vec<_> = modes.iter().map(|(_, m)| (m.x, m.y)).collect();
+    let new = layout_with_primary(&old, t);
+
+    // Stage every display first (CDS_UPDATEREGISTRY | CDS_NORESET), then switch them all at once.
+    let mut arrange = |at: &[(i32, i32)]| {
+        for ((d, dm), &(x, y)) in modes.iter_mut().zip(at) {
+            (dm.x, dm.y) = (x, y);
+            let primary = if (x, y) == (0, 0) { 0x10 } else { 0 }; // CDS_SET_PRIMARY
+            if unsafe { ChangeDisplaySettingsExW(d.name.as_ptr(), dm, 0, 0x1000_0001 | primary, null()) } != 0 { return false }
+        }
+        unsafe { ChangeDisplaySettingsExW(null(), null(), 0, 0, null()) == 0 }
+    };
+    if arrange(&new) { return Ok(()) }
+    arrange(&old); // don't leave a half-staged layout for the next restart
+    Err(FAILED.into())
 }
 
 /// One channel's ramp. 50/50/1.0 is identity.
@@ -125,37 +140,59 @@ fn fail(msg: &str) -> ! {
     exit(1)
 }
 
+/// Slider values that produce this curve, if any do. Lets the window start from what's really on screen.
+fn fit(have: &[u16; 256]) -> Option<[f64; 3]> {
+    let close = |v: [f64; 3]| !curve_differs(have, &curve(v[0], v[1], v[2]));
+    if close(DEFAULT) { return Some(DEFAULT) }
+    // Clipped entries say nothing about the slope, so only use the ones in between (some drivers keep just the top byte).
+    let pts: Vec<(f64, f64)> = have.iter().enumerate().filter(|(_, &y)| (0x100..0xFF00).contains(&y)).map(|(i, &y)| (i as f64 / 255.0, y as f64 / 65535.0)).collect();
+    if pts.len() < 2 { return None }
+    let n = pts.len() as f64;
+    // Whole percentages first (all the window can set), then tenths (the command line can).
+    [1.0, 10.0].into_iter().find_map(|scale| {
+        (30..=280).filter_map(|g| {
+            // For a given gamma the curve is a straight line in x^(1/gamma): least squares gives contrast and brightness.
+            let gamma = g as f64 / 100.0;
+            let xs: Vec<f64> = pts.iter().map(|p| p.0.powf(1.0 / gamma)).collect();
+            let (mx, my) = (xs.iter().sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+            let var: f64 = xs.iter().map(|x| (x - mx).powi(2)).sum();
+            let slope = xs.iter().zip(&pts).map(|(x, p)| (x - mx) * (p.1 - my)).sum::<f64>() / var;
+            let round = |x: f64| (x * scale).round() / scale;
+            let v = [round((my - (mx - 0.5) * slope) * 100.0), round(slope * 50.0), gamma];
+            if !(0.0..=100.0).contains(&v[0]) || !(0.0..=100.0).contains(&v[1]) || !close(v) { return None }
+            let off: u64 = curve(v[0], v[1], v[2]).iter().zip(have).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+            Some((off, v))
+        }).min_by_key(|(off, _)| *off).map(|(_, v)| v)
+    })
+}
+
 /// Replace the given channels' curves in ONE read-modify-write. Separate back-to-back writes
 /// per channel don't stick: the next read can return the old ramp and undo the previous channel.
-fn apply_curves(display: &DisplayDevice, curves: &[(usize, [u16; 256])]) -> Result<(), &'static str> {
+fn apply_curves(display: &DisplayDevice, curves: &[(usize, [u16; 256])]) -> Result<(), String> {
+    let mut ramp: Ramp = [[0; 256]; 3];
+    if curves.len() < 3 {
+        // The other channels must keep what they have; without knowing it, writing would black them out.
+        ramp = current_ramp(display).ok_or("Couldn't read this display's current colours, so nothing was changed.")?;
+    }
+    for &(ch, c) in curves { ramp[ch] = c }
     unsafe {
         let dc = CreateDCW(display.name.as_ptr(), display.name.as_ptr(), null(), null());
-        if dc == 0 { return Err("could not open display") }
-        let mut ramp: Ramp = [[0; 256]; 3];
-        GetDeviceGammaRamp(dc, &mut ramp);
-        for &(ch, c) in curves { ramp[ch] = c }
+        if dc == 0 { return Err("Couldn't open this display.".into()) }
         let ok = SetDeviceGammaRamp(dc, &ramp);
         DeleteDC(dc);
         if ok == 0 {
-            return Err("Windows blocked these settings because they're too far from normal colours. Try milder values, \
-                  or lift the limit: set DWORD GdiIcmGammaRange = 256 under \
-                  HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM and restart.");
+            return Err("Windows blocked these settings because they're too far from normal colours. Try milder values, or remove the Windows limit.".into());
         }
     }
     Ok(())
 }
 
-fn apply(display: &DisplayDevice, channels: &[usize], c: [u16; 256]) -> Result<(), &'static str> {
-    apply_curves(display, &channels.iter().map(|&ch| (ch, c)).collect::<Vec<_>>())
-}
-
-fn apply_all(display: &DisplayDevice, v: &Settings) -> Result<(), String> {
-    let curves: Vec<_> = (0..3).map(|ch| (ch, curve(v[ch][0], v[ch][1], v[ch][2]))).collect();
-    apply_curves(display, &curves).map_err(String::from)
+fn apply(display: &DisplayDevice, channels: &[usize], v: &Settings) -> Result<(), String> {
+    apply_curves(display, &channels.iter().map(|&ch| (ch, curve(v[ch][0], v[ch][1], v[ch][2]))).collect::<Vec<_>>())
 }
 
 const DEFAULT: [f64; 3] = [50.0, 50.0, 1.0]; // brightness, contrast, gamma
-const CHANNELS: [&str; 4] = ["All channels", "Red", "Green", "Blue"];
+const CHANNELS: [&str; 4] = ["All", "Red", "Green", "Blue"];
 
 type Settings = [[f64; 3]; 3]; // [r/g/b] = brightness, contrast, gamma
 type Profile = (String, Settings);
@@ -214,7 +251,7 @@ fn within_limit(c: &[u16; 256], limit: u32) -> bool {
 }
 
 fn allowed(v: [f64; 3], limit: u32) -> bool {
-    within_limit(&curve(v[0], v[1], v[2]), limit)
+    limit >= 256 || within_limit(&curve(v[0], v[1], v[2]), limit)
 }
 
 /// The stretch of slider `k` around its current value that Windows accepts, given the other two.
@@ -229,6 +266,19 @@ fn slider_range(v: [f64; 3], k: usize, limit: u32) -> (f64, f64) {
     (a.max(lo), b.min(hi))
 }
 
+/// Same, for several channels moved together: the stretch all of them accept. None if there isn't one.
+fn shared_range(vals: &Settings, channels: &[usize], k: usize, limit: u32) -> Option<(f64, f64)> {
+    let mut seen: Vec<[f64; 3]> = Vec::new();
+    let mut r = (SLIDERS[k].0, SLIDERS[k].1);
+    for &ch in channels {
+        if seen.contains(&vals[ch]) { continue } // identical channels are the usual case; don't redo the search
+        let (a, b) = slider_range(vals[ch], k, limit);
+        r = (r.0.max(a), r.1.min(b));
+        seen.push(vals[ch]);
+    }
+    (r.0 <= r.1).then_some(r)
+}
+
 /// Runs reg.exe elevated (Windows shows its admin prompt) to set or remove GdiIcmGammaRange.
 fn set_limit_lifted(lift: bool) -> Result<(), String> {
     let params = if lift {
@@ -236,17 +286,20 @@ fn set_limit_lifted(lift: bool) -> Result<(), String> {
     } else {
         format!(r#"delete "HKLM\{ICM_KEY}" /v GdiIcmGammaRange /f"#)
     };
-    let r = unsafe { ShellExecuteW(0, wide("runas").as_ptr(), wide("reg.exe").as_ptr(), wide(&params).as_ptr(), null(), 0) };
+    // Full path: a bare "reg.exe" could pick up a file of that name from the folder ColorTune was started in, as admin.
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() { return Err("Couldn't find the Windows system folder.".into()) }
+    let dir = wstr(&buf);
+    let r = unsafe {
+        ShellExecuteW(0, wide("runas").as_ptr(), wide(&format!(r"{dir}\reg.exe")).as_ptr(), wide(&params).as_ptr(), wide(&dir).as_ptr(), 0)
+    };
     if r > 32 { Ok(()) } else { Err("Admin permission wasn't given, so the Windows limit is unchanged.".into()) }
 }
 
-fn ramp_of(v: &Settings) -> Ramp {
-    std::array::from_fn(|ch| curve(v[ch][0], v[ch][1], v[ch][2]))
-}
-
-/// More than 1/256 off anywhere means something else replaced our ramp.
-fn ramp_differs(a: &Ramp, b: &Ramp) -> bool {
-    a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| x.abs_diff(*y) > 256)
+/// More than 1/256 off anywhere means something else replaced our curve; less is driver rounding.
+fn curve_differs(a: &[u16; 256], b: &[u16; 256]) -> bool {
+    a.iter().zip(b).any(|(x, y)| x.abs_diff(*y) > 256)
 }
 
 fn current_ramp(display: &DisplayDevice) -> Option<Ramp> {
@@ -260,214 +313,439 @@ fn current_ramp(display: &DisplayDevice) -> Option<Ramp> {
     }
 }
 
-/// (keep applied?, settings per display), shared between the window and the watcher thread.
-type Shared = Arc<Mutex<(bool, Vec<Settings>)>>;
+/// What ColorTune knows about one display's colours.
+#[derive(Clone, Copy)]
+struct Look {
+    vals: Settings,
+    known: [bool; 3], // false: this channel holds a curve the sliders can't express (e.g. a calibration profile)
+    owned: bool,      // changed in this window, so it's ours to keep applied
+}
 
-/// Games in exclusive fullscreen reset the gamma ramp when they switch display mode.
-/// Every second, put back any display whose settings were changed from the defaults.
+impl Look {
+    fn read(d: &DisplayDevice) -> Look {
+        let found: [Option<[f64; 3]>; 3] = current_ramp(d).map_or([None; 3], |r| std::array::from_fn(|ch| fit(&r[ch])));
+        Look { vals: found.map(|f| f.unwrap_or(DEFAULT)), known: found.map(|f| f.is_some()), owned: false }
+    }
+
+    /// Channels to put back if something else changes them.
+    fn kept(&self) -> Vec<usize> {
+        if !self.owned || self.vals == [DEFAULT; 3] { return vec![] } // at the defaults, leave the display alone
+        (0..3).filter(|&ch| self.known[ch]).collect()
+    }
+}
+
+/// Shared between the window and the watcher thread. Held while writing a ramp, so the two never race.
+struct Shared { keep: bool, displays: Vec<Monitor>, looks: HashMap<String, Look> }
+
+/// Every second: notice plugged/unplugged displays, and put back colours that something else reset
+/// (games in exclusive fullscreen do that when they switch display mode).
 // ponytail: 1 s polling, a few cheap GDI calls per display; an event hook would need far more code
-fn keep_applied(displays: Vec<DisplayDevice>, shared: Shared) {
+fn watch(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let (on, vals) = shared.lock().unwrap().clone();
-        if !on { continue }
-        for (d, v) in displays.iter().zip(&vals) {
-            if *v == [DEFAULT; 3] { continue } // untouched displays are left alone
-            if current_ramp(d).is_some_and(|have| ramp_differs(&have, &ramp_of(v))) {
-                let _ = apply_all(d, v); // rejected? try again next second
-            }
+        let now = displays();
+        let mut s = shared.lock().unwrap();
+        if s.displays != now {
+            s.displays = now;
+            ctx.request_repaint();
+        }
+        if !s.keep { continue }
+        for m in &s.displays {
+            let Some(look) = s.looks.get(&m.id) else { continue };
+            let kept = look.kept();
+            if kept.is_empty() { continue }
+            let changed = current_ramp(&m.dev).is_some_and(|have| {
+                kept.iter().any(|&ch| curve_differs(&have[ch], &curve(look.vals[ch][0], look.vals[ch][1], look.vals[ch][2])))
+            });
+            if changed { let _ = apply(&m.dev, &kept, &look.vals); } // rejected? try again next second
         }
     }
 }
 
+const BG: Color32 = Color32::from_rgb(16, 17, 21);
+const CARD: Color32 = Color32::from_rgb(25, 27, 33);
+const RAISED: Color32 = Color32::from_rgb(38, 41, 50);
+const LINE: Color32 = Color32::from_rgb(48, 52, 63);
+const TEXT: Color32 = Color32::from_rgb(232, 234, 240);
+const MUTED: Color32 = Color32::from_rgb(150, 156, 170);
+const ACCENT: Color32 = Color32::from_rgb(98, 148, 255);
+const RGB: [Color32; 3] = [Color32::from_rgb(255, 96, 96), Color32::from_rgb(76, 214, 122), Color32::from_rgb(98, 148, 255)];
+
 struct Gui {
     keep: bool,
-    shared: Shared,
+    shared: Arc<Mutex<Shared>>,
     displays: Vec<Monitor>,
+    looks: HashMap<String, Look>, // by monitor id; kept while unplugged so a replug gets its colours back
     sel: usize,
-    channel: usize,      // index into CHANNELS
-    vals: Vec<Settings>, // per display
+    channel: usize, // index into CHANNELS
     profiles: Vec<Profile>,
     new_name: String,
     error: String,
 }
 
-fn section<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    Frame::new().fill(Color32::from_gray(30)).corner_radius(10).inner_margin(14).show(ui, |ui| {
+enum Action { Set(usize, f64), Reset, Load(usize), Save(String), Delete(usize), Lift(bool), MakePrimary }
+
+fn semibold(size: f32) -> FontId { FontId::new(size, FontFamily::Name("semibold".into())) }
+fn muted(t: impl Into<String>) -> RichText { RichText::new(t).color(MUTED).size(13.0) }
+
+fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::new().fill(CARD).stroke(Stroke::new(1.0, LINE.gamma_multiply(0.6))).corner_radius(12).inner_margin(16).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(title).strong().size(15.0).color(ACCENT));
-        ui.add_space(6.0);
         add(ui)
     }).inner
 }
 
-/// Clickable monitor icon with the maker's name on the screen.
-fn monitor_card(ui: &mut Ui, m: &Monitor, label: &str, selected: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(150.0, 135.0), Sense::click());
+fn heading(ui: &mut Ui, t: &str) {
+    ui.label(RichText::new(t).font(semibold(16.0)).color(TEXT));
+}
+
+/// On/off switch with its label.
+fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        let text = ui.add(egui::Label::new(RichText::new(label).color(TEXT)).selectable(false).sense(Sense::click()));
+        let (rect, mut resp) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, *on, label));
+        if resp.clicked() || text.clicked() { *on = !*on; resp.mark_changed() }
+        let t = ui.ctx().animate_bool(resp.id, *on);
+        let p = ui.painter();
+        p.rect_filled(rect, 11.0, RAISED.lerp_to_gamma(ACCENT, t));
+        if resp.has_focus() { p.rect_stroke(rect.expand(2.0), 13.0, Stroke::new(1.5, TEXT), StrokeKind::Outside); }
+        p.circle_filled(pos2(egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t), rect.center().y), 7.5, Color32::WHITE);
+        resp | text
+    }).inner
+}
+
+/// Clickable monitor picture with the maker's name on the screen.
+fn monitor_card(ui: &mut Ui, m: &Monitor, number: usize, selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(168.0, 142.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // some makers repeat their name in the model ("LG ULTRAGEAR")
+    let name = if m.model.starts_with(&m.brand) { m.model.clone() } else { format!("{} {}", m.brand, m.model).trim().to_string() };
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name));
     let p = ui.painter();
-    let bg = if selected { ACCENT.gamma_multiply(0.15) } else if resp.hovered() { Color32::from_gray(42) } else { Color32::TRANSPARENT };
-    p.rect_filled(rect, 10.0, bg);
-    if selected { p.rect_stroke(rect, 10.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside); }
+    let bg = if selected { ACCENT.gamma_multiply(0.14) } else if resp.hovered() || resp.has_focus() { RAISED } else { Color32::TRANSPARENT };
+    let border = if selected { Stroke::new(1.5, ACCENT) } else { Stroke::new(1.0, LINE) };
+    p.rect(rect, 10.0, bg, border, StrokeKind::Inside);
 
     let top = rect.center_top();
-    let bezel = Rect::from_center_size(top + vec2(0.0, 42.0), vec2(104.0, 62.0));
-    p.rect_filled(bezel, 5.0, Color32::from_gray(15));
-    let screen = bezel.shrink(4.0);
-    p.rect_filled(screen, 2.0, if selected { Color32::from_rgb(30, 62, 36) } else { Color32::from_rgb(30, 42, 62) });
-    let name = if m.brand.is_empty() { "?" } else { m.brand.as_str() };
-    p.text(screen.center(), Align2::CENTER_CENTER, name, FontId::proportional(18.0), Color32::WHITE);
-    p.rect_filled(Rect::from_center_size(top + vec2(0.0, 78.0), vec2(12.0, 10.0)), 0.0, Color32::from_gray(70));
-    p.rect_filled(Rect::from_center_size(top + vec2(0.0, 84.0), vec2(46.0, 4.0)), 2.0, Color32::from_gray(70));
+    let bezel = Rect::from_center_size(top + vec2(0.0, 46.0), vec2(104.0, 62.0));
+    let stand = if selected { ACCENT.gamma_multiply(0.7) } else { Color32::from_rgb(78, 83, 97) };
+    p.rect_filled(Rect::from_center_size(top + vec2(0.0, 81.0), vec2(12.0, 9.0)), 0.0, stand);
+    p.rect_filled(Rect::from_center_size(top + vec2(0.0, 86.5), vec2(44.0, 4.0)), 2.0, stand);
+    p.rect_filled(bezel, 6.0, stand);
+    p.rect_filled(bezel.shrink(3.0), 4.0, if selected { Color32::from_rgb(28, 42, 78) } else { Color32::from_rgb(30, 33, 41) });
+    p.text(bezel.center(), Align2::CENTER_CENTER, if m.brand.is_empty() { "?" } else { &m.brand }, semibold(17.0), TEXT);
 
-    let text = if selected { ACCENT } else { Color32::from_gray(225) };
-    p.text(top + vec2(0.0, 103.0), Align2::CENTER_CENTER, format!("{} {}", m.brand, m.model).trim(), FontId::proportional(14.0), text);
-    p.text(top + vec2(0.0, 121.0), Align2::CENTER_CENTER, label, FontId::proportional(12.0), Color32::from_gray(140));
+    let mut job = egui::text::LayoutJob::simple_singleline(name, FontId::proportional(14.0), TEXT);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 16.0);
+    let g = p.layout_job(job);
+    p.galley(pos2(rect.center().x - g.size().x / 2.0, rect.top() + 95.0), g, TEXT);
+    let (label, col) = if m.primary { (format!("Display {number}  ·  Main"), ACCENT) } else { (format!("Display {number}"), MUTED) };
+    p.text(top + vec2(0.0, 125.0), Align2::CENTER_CENTER, label, FontId::proportional(12.5), col);
     resp.clicked()
+}
+
+/// What the sliders do, drawn: input left to right, output bottom to top.
+fn curve_plot(ui: &mut Ui, look: &Look, size: egui::Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter().with_clip_rect(rect);
+    p.rect(rect, 8.0, BG, Stroke::new(1.0, LINE), StrokeKind::Inside);
+    let area = rect.shrink(8.0);
+    for i in 1..4 {
+        let f = i as f32 / 4.0;
+        p.hline(area.x_range(), egui::lerp(area.y_range(), f), Stroke::new(1.0, RAISED.gamma_multiply(0.7)));
+        p.vline(egui::lerp(area.x_range(), f), area.y_range(), Stroke::new(1.0, RAISED.gamma_multiply(0.7)));
+    }
+    p.extend(egui::Shape::dashed_line(&[area.left_bottom(), area.right_top()], Stroke::new(1.0, MUTED.gamma_multiply(0.6)), 4.0, 4.0));
+    let line = |ch: usize, col: Color32| {
+        let v = look.vals[ch];
+        let pts = curve(v[0], v[1], v[2]).iter().enumerate()
+            .map(|(i, &y)| pos2(egui::lerp(area.x_range(), i as f32 / 255.0), egui::lerp(area.bottom()..=area.top(), y as f32 / 65535.0))).collect();
+        p.add(egui::Shape::line(pts, Stroke::new(2.0, col)));
+    };
+    if look.known == [true; 3] && look.vals[0] == look.vals[1] && look.vals[1] == look.vals[2] {
+        line(0, TEXT);
+    } else {
+        (0..3).filter(|&ch| look.known[ch]).for_each(|ch| line(ch, RGB[ch]));
+    }
+}
+
+impl Gui {
+    /// Take over a new display list, reading the real colours of anything we haven't changed ourselves.
+    fn adopt(&mut self, displays: Vec<Monitor>) {
+        let selected = self.displays.get(self.sel).map(|m| m.id.clone());
+        for m in &displays {
+            if !self.looks.get(&m.id).is_some_and(|l| l.owned) { self.looks.insert(m.id.clone(), Look::read(&m.dev)); }
+        }
+        self.sel = displays.iter().position(|m| Some(&m.id) == selected.as_ref())
+            .or_else(|| displays.iter().position(|m| m.primary)).unwrap_or(0);
+        self.displays = displays;
+    }
+
+    fn targets(&self) -> Vec<usize> {
+        if self.channel == 0 { vec![0, 1, 2] } else { vec![self.channel - 1] }
+    }
+
+    fn perform(&mut self, action: Action) -> Result<(), String> {
+        let Some(m) = self.displays.get(self.sel).cloned() else { return Ok(()) };
+        let mut look = self.looks[&m.id];
+        let channels = match action {
+            // Only the slider that moved: channels with different settings keep the rest of theirs.
+            Action::Set(k, x) => {
+                let t = self.targets();
+                for &ch in &t { look.vals[ch][k] = x }
+                t
+            }
+            Action::Reset => { look.vals = [DEFAULT; 3]; vec![0, 1, 2] }
+            Action::Load(i) => { look.vals = self.profiles[i].1; vec![0, 1, 2] }
+            Action::Save(name) => {
+                match self.profiles.iter_mut().find(|p| p.0 == name) {
+                    Some(p) => p.1 = look.vals,
+                    None => self.profiles.push((name, look.vals)),
+                }
+                self.new_name.clear();
+                return save_profiles(&self.profiles);
+            }
+            Action::Delete(i) => {
+                self.profiles.remove(i);
+                return save_profiles(&self.profiles);
+            }
+            Action::Lift(on) => return set_limit_lifted(on),
+            Action::MakePrimary => {
+                set_primary(&m.dev)?;
+                self.adopt(displays());
+                return Ok(());
+            }
+        };
+        // On a rejection `look` is dropped, so the sliders never show (or save) values Windows refused.
+        let mut s = self.shared.lock().unwrap();
+        apply(&m.dev, &channels, &look.vals)?;
+        for &ch in &channels { look.known[ch] = true }
+        look.owned = true;
+        self.looks.insert(m.id, look);
+        s.looks = self.looks.clone();
+        Ok(())
+    }
+
+    fn header(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("ColorTune").font(semibold(26.0)).color(Color32::WHITE));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                toggle(ui, &mut self.keep, "Keep applied")
+                    .on_hover_text("Puts your settings back if a fullscreen game resets them. Works while ColorTune is open (minimised is fine).");
+            });
+        });
+    }
+
+    fn display_card(&mut self, ui: &mut Ui, act: &mut Option<Action>) {
+        let current = &self.displays[self.sel];
+        ui.horizontal(|ui| {
+            ui.set_min_height(32.0); // button or label, same height: the cards below shouldn't jump
+            heading(ui, "Displays");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if current.primary {
+                    ui.label(muted("This is your main display"));
+                } else if ui.button("Make main display").on_hover_text("Moves the taskbar and new windows to this display. The arrangement stays the same.").clicked() {
+                    *act = Some(Action::MakePrimary);
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+            for (i, m) in self.displays.iter().enumerate() {
+                if monitor_card(ui, m, i + 1, self.sel == i) { self.sel = i }
+            }
+        });
+    }
+
+    fn colour_card(&mut self, ui: &mut Ui, act: &mut Option<Action>) {
+        ui.horizontal(|ui| {
+            heading(ui, "Colour");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Restore defaults").clicked() { *act = Some(Action::Reset) }
+            });
+        });
+        ui.add_space(8.0);
+
+        let look = self.looks[&self.displays[self.sel].id];
+        let limit = gamma_limit();
+        ui.horizontal_top(|ui| {
+            const PLOT: f32 = 210.0;
+            let wide = ui.available_width() > 560.0;
+            let left = if wide { ui.available_width() - PLOT - 24.0 } else { ui.available_width() };
+            ui.allocate_ui_with_layout(vec2(left, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(left);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (i, name) in CHANNELS.iter().enumerate() {
+                        let (on, col) = (self.channel == i, if i == 0 { TEXT } else { RGB[i - 1] });
+                        let b = Button::new(RichText::new(*name).color(if on { col } else { MUTED }))
+                            .fill(if on { RAISED } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::new(1.0, if on { col.gamma_multiply(0.6) } else { Color32::TRANSPARENT }));
+                        if ui.add(b).clicked() { self.channel = i }
+                    }
+                });
+                ui.add_space(6.0);
+
+                let targets = self.targets();
+                for (k, name) in ["Brightness", "Contrast", "Gamma"].into_iter().enumerate() {
+                    let (lo, hi, unit, dec) = SLIDERS[k];
+                    let mut x = look.vals[targets[0]][k];
+                    let mixed = targets.iter().any(|&ch| look.vals[ch][k] != x);
+                    let range = shared_range(&look.vals, &targets, k, limit); // sliders stop where Windows would start refusing
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name).color(TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if mixed {
+                                ui.label(muted("Channels differ")).on_hover_text("Showing Red. Moving this sets all three channels to the same value.");
+                            } else if let Some((a, b)) = range.filter(|&(a, b)| a > lo + 1e-6 || b < hi - 1e-6) {
+                                ui.label(muted(format!("Windows limit {a:.dec$}–{b:.dec$}{unit}"))).on_hover_text("Windows blocks values past this point. Remove the limit below to go further.");
+                            }
+                        });
+                    });
+                    ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(80.0);
+                    if ui.add(Slider::new(&mut x, lo..=hi).suffix(unit).fixed_decimals(dec)).changed() {
+                        if let Some((a, b)) = range { x = x.clamp(a, b) }
+                        *act = Some(Action::Set(k, x));
+                    }
+                }
+            });
+            if wide {
+                ui.add_space(12.0);
+                ui.vertical(|ui| curve_plot(ui, &look, vec2(PLOT, PLOT)));
+            }
+        });
+
+        if look.known.contains(&false) {
+            ui.add_space(8.0);
+            ui.label(muted("Another program or a calibration profile set some of this display's colours. Moving a slider replaces them."));
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            let (text, button, tip) = if limit >= 256 {
+                ("Windows limit is off. If extreme values are still blocked, restart Windows.", "Restore limit",
+                 "Asks for admin permission, then removes GdiIcmGammaRange.")
+            } else {
+                ("Windows stops extreme values.", "Remove limit (admin)",
+                 "Asks for admin permission, then sets GdiIcmGammaRange = 256. Any app can then push your screen to extremes \
+                  (even fully black). May need a Windows restart to take effect.")
+            };
+            ui.label(muted(text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(button).on_hover_text(tip).clicked() { *act = Some(Action::Lift(limit < 256)) }
+            });
+        });
+    }
+
+    fn profile_card(&mut self, ui: &mut Ui, act: &mut Option<Action>) {
+        heading(ui, "Profiles");
+        ui.label(muted("Save this display's settings and apply them to any display."));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let edit = ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text("Profile name").desired_width(240.0).margin(Margin::symmetric(10, 6)));
+            let name = self.new_name.trim().replace(['\t', '\n', '\r'], " ");
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.add_enabled(!name.is_empty(), Button::new("Save current")).clicked() || enter) && !name.is_empty() { *act = Some(Action::Save(name)) }
+        });
+        for (i, (name, _)) in self.profiles.iter().enumerate() {
+            ui.add_space(2.0);
+            Frame::new().fill(BG).corner_radius(8).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Delete").clicked() { *act = Some(Action::Delete(i)) }
+                        if ui.button("Apply").clicked() { *act = Some(Action::Load(i)) }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(name).color(TEXT)).truncate()));
+                    });
+                });
+            });
+        }
+    }
 }
 
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        // vals only ever hold what Windows accepted (rejections snap back), so the watcher enforces real settings
-        *self.shared.lock().unwrap() = (self.keep, self.vals.clone());
-        egui::CentralPanel::default().frame(Frame::new().fill(Color32::from_gray(20)).inner_margin(18)).show(ui, |ui| {
-          egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label(RichText::new("Adjust Desktop Colour Settings").size(24.0).strong().color(Color32::WHITE));
-            ui.label(RichText::new("Brightness, contrast and gamma for each display").color(Color32::from_gray(140)));
-            if !self.error.is_empty() {
-                ui.add_space(8.0);
-                Frame::new().fill(Color32::from_rgb(70, 28, 26)).corner_radius(8).inner_margin(10).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.colored_label(Color32::from_rgb(255, 170, 160), &self.error);
-                });
-            }
-            ui.add_space(12.0);
+        let latest = self.shared.lock().unwrap().displays.clone();
+        if latest != self.displays { self.adopt(latest) }
 
-            let n = self.displays.len();
-            section(ui, "1   Select a display", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (i, m) in self.displays.iter().enumerate() {
-                        if monitor_card(ui, m, &format!("{} of {n}", i + 1), self.sel == i) { self.sel = i }
+        let mut act = None;
+        egui::CentralPanel::default().frame(Frame::new().fill(BG)).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                Frame::new().inner_margin(20).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    self.header(ui);
+                    if !self.error.is_empty() {
+                        Frame::new().fill(Color32::from_rgb(66, 28, 32)).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.colored_label(Color32::from_rgb(255, 176, 176), &self.error);
+                        });
                     }
+                    ui.add_space(6.0);
+                    if self.displays.is_empty() {
+                        card(ui, |ui| ui.label("No displays found. They'll show up here once connected."));
+                        return;
+                    }
+                    card(ui, |ui| self.display_card(ui, &mut act));
+                    ui.add_space(6.0);
+                    card(ui, |ui| self.colour_card(ui, &mut act));
+                    ui.add_space(6.0);
+                    card(ui, |ui| self.profile_card(ui, &mut act));
                 });
             });
-            ui.add_space(10.0);
-
-            let targets: Vec<usize> = if self.channel == 0 { vec![0, 1, 2] } else { vec![self.channel - 1] };
-            let mut v = self.vals[self.sel][targets[0]]; // "All" shows red's values
-            let mut changed = false;
-            let mut reset = false;
-            let mut lift = None;
-            let limit = gamma_limit();
-            // Each slider stops where Windows would start rejecting, given the other two.
-            let ranges: [(f64, f64); 3] = std::array::from_fn(|k| slider_range(v, k, limit));
-            section(ui, "2   Colour enhancements", |ui| {
-                egui::Grid::new("adjust").num_columns(3).spacing([24.0, 12.0]).show(ui, |ui| {
-                    ui.label("Colour channel");
-                    ComboBox::from_id_salt("channel").width(170.0).selected_text(CHANNELS[self.channel]).show_ui(ui, |ui| {
-                        for (i, name) in CHANNELS.iter().enumerate() { ui.selectable_value(&mut self.channel, i, *name); }
-                    });
-                    ui.end_row();
-                    for (k, name) in ["Brightness", "Contrast", "Gamma"].into_iter().enumerate() {
-                        let (lo, hi, unit, dec) = SLIDERS[k];
-                        ui.label(name);
-                        let slider = Slider::new(&mut v[k], lo..=hi).suffix(unit).fixed_decimals(dec);
-                        if ui.add(slider).changed() {
-                            v[k] = v[k].clamp(ranges[k].0, ranges[k].1);
-                            changed = true;
-                        }
-                        let (a, b) = ranges[k];
-                        if a > lo + 1e-6 || b < hi - 1e-6 {
-                            ui.label(RichText::new(format!("Windows limit {a:.dec$}–{b:.dec$}{unit}")).color(Color32::from_gray(130)).size(12.5))
-                                .on_hover_text("Windows blocks values past this point. Remove the limit below to go further.");
-                        }
-                        ui.end_row();
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let grey = |t: &str| RichText::new(t).color(Color32::from_gray(130)).size(12.5);
-                    if limit >= 256 {
-                        ui.label(grey("Windows limit is off. If extreme values are still blocked, restart Windows."));
-                        if ui.button("Restore limit").on_hover_text("Asks for admin permission, then removes GdiIcmGammaRange.").clicked() { lift = Some(false) }
-                    } else {
-                        ui.label(grey("Windows stops extreme values."));
-                        if ui.button("Remove limit (admin)")
-                            .on_hover_text("Asks for admin permission, then sets GdiIcmGammaRange = 256. Any app can then push your \
-                                            screen to extremes (even fully black). May need a Windows restart to take effect.")
-                            .clicked() { lift = Some(true) }
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    reset = ui.button("Restore Defaults").clicked();
-                    ui.add_space(12.0);
-                    ui.checkbox(&mut self.keep, "Keep applied")
-                        .on_hover_text("Puts your settings back if a fullscreen game resets them. Works while ColorTune is open (minimised is fine).");
-                });
-            });
-            ui.add_space(10.0);
-
-            let (mut save, mut load, mut delete) = (None, None, None);
-            section(ui, "3   Profiles", |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text("Profile name").desired_width(240.0));
-                    let name = self.new_name.trim().replace(['\t', '\n', '\r'], " ");
-                    if ui.add_enabled(!name.is_empty(), egui::Button::new("Save current")).clicked() { save = Some(name) }
-                });
-                ui.label(RichText::new("Saves the selected display's settings, all channels").color(Color32::from_gray(130)).size(12.5));
-                ui.add_space(6.0);
-                if self.profiles.is_empty() {
-                    ui.label(RichText::new("No profiles yet").color(Color32::from_gray(130)));
-                }
-                egui::Grid::new("profiles").num_columns(3).spacing([12.0, 6.0]).min_col_width(0.0).show(ui, |ui| {
-                    for (i, (name, _)) in self.profiles.iter().enumerate() {
-                        ui.add_sized([260.0, 20.0], egui::Label::new(RichText::new(name).strong()).truncate());
-                        if ui.button("Apply").clicked() { load = Some(i) }
-                        if ui.button("Delete").clicked() { delete = Some(i) }
-                        ui.end_row();
-                    }
-                });
-            });
-
-            let display = &self.displays[self.sel].dev;
-            let before = self.vals[self.sel];
-            let result = if reset {
-                self.vals[self.sel] = [DEFAULT; 3];
-                Some(apply_all(display, &self.vals[self.sel]))
-            } else if changed {
-                for &t in &targets { self.vals[self.sel][t] = v }
-                Some(apply(display, &targets, curve(v[0], v[1], v[2])).map_err(String::from))
-            } else if let Some(i) = load {
-                self.vals[self.sel] = self.profiles[i].1;
-                Some(apply_all(display, &self.vals[self.sel]))
-            } else if let Some(name) = save {
-                let entry = (name, self.vals[self.sel]);
-                match self.profiles.iter_mut().find(|p| p.0 == entry.0) {
-                    Some(p) => *p = entry,
-                    None => self.profiles.push(entry),
-                }
-                self.new_name.clear();
-                Some(save_profiles(&self.profiles))
-            } else if let Some(i) = delete {
-                self.profiles.remove(i);
-                Some(save_profiles(&self.profiles))
-            } else if let Some(on) = lift {
-                Some(set_limit_lifted(on))
-            } else {
-                None
-            };
-            // the elevated reg.exe finishes in the background; re-read the limit shortly after
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-            if let Some(r) = result {
-                // Rejected: snap the sliders back to what's really on screen, so they never show (or save) values Windows refused.
-                if r.is_err() { self.vals[self.sel] = before }
-                self.error = r.err().unwrap_or_default();
-                ui.ctx().request_repaint(); // the message is drawn at the top, so show it on the next frame
-            }
-          });
         });
+
+        if let Some(a) = act {
+            self.error = self.perform(a).err().unwrap_or_default();
+            ui.ctx().request_repaint(); // the message is drawn at the top, so show it on the next frame
+        }
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.keep = self.keep;
+            s.displays.clone_from(&self.displays);
+        }
+        // the elevated reg.exe finishes in the background; re-read the limit shortly after
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
+}
+
+/// Windows' own UI font where available, egui's built-in one otherwise.
+fn style(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    fonts.families.insert(FontFamily::Name("semibold".into()), fallback);
+    let dir = std::path::PathBuf::from(env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts");
+    for (file, family) in [("segoeui.ttf", FontFamily::Proportional), ("seguisb.ttf", FontFamily::Name("semibold".into()))] {
+        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+            fonts.font_data.insert(file.into(), Arc::new(FontData::from_owned(bytes)));
+            fonts.families.get_mut(&family).unwrap().insert(0, file.into());
+        }
+    }
+    ctx.set_fonts(fonts);
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG;
+    v.window_fill = CARD;
+    v.extreme_bg_color = BG;
+    v.selection.bg_fill = ACCENT;
+    v.slider_trailing_fill = true;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE.gamma_multiply(0.7));
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    let hover = Color32::from_rgb(52, 56, 68);
+    for (w, fill, edge) in [(&mut v.widgets.inactive, RAISED, LINE), (&mut v.widgets.hovered, hover, MUTED), (&mut v.widgets.active, hover, ACCENT)] {
+        (w.bg_fill, w.weak_bg_fill) = (fill, fill);
+        w.bg_stroke = Stroke::new(1.0, edge);
+        w.fg_stroke = Stroke::new(1.0, TEXT);
+        w.corner_radius = CornerRadius::same(7);
+        w.expansion = 0.0;
+    }
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|s| {
+        s.spacing.button_padding = vec2(12.0, 6.0);
+        s.spacing.interact_size.y = 26.0;
+        for (_, f) in s.text_styles.iter_mut() { f.size += 1.5 }
+    });
 }
 
 fn main() {
@@ -476,29 +754,21 @@ fn main() {
     let list = displays();
 
     if cmd.is_empty() {
-        if list.is_empty() { fail("no displays found") }
-        let shared: Shared = Arc::new(Mutex::new((true, vec![[DEFAULT; 3]; list.len()])));
-        let (devs, s) = (list.iter().map(|m| m.dev.clone()).collect(), shared.clone());
-        std::thread::spawn(move || keep_applied(devs, s));
-        let gui = Gui {
-            keep: true, shared,
-            vals: vec![[DEFAULT; 3]; list.len()], displays: list, sel: 0, channel: 0,
+        let shared = Arc::new(Mutex::new(Shared { keep: true, displays: list.clone(), looks: HashMap::new() }));
+        let mut gui = Gui {
+            keep: true, shared: shared.clone(), displays: vec![], looks: HashMap::new(), sel: 0, channel: 0,
             profiles: load_profiles(), new_name: String::new(), error: String::new(),
         };
+        gui.adopt(list);
         let opts = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([600.0, 720.0])
+            viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 800.0]).with_min_inner_size([480.0, 420.0])
                 .with_icon(Arc::new(egui::IconData { rgba: icon::icon_rgba(64), width: 64, height: 64 })),
             ..Default::default()
         };
         eframe::run_native("ColorTune", opts, Box::new(|cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            cc.egui_ctx.all_styles_mut(|s| {
-                s.spacing.slider_width = 280.0;
-                s.spacing.button_padding = vec2(12.0, 6.0);
-                s.visuals.selection.bg_fill = ACCENT;
-                s.visuals.slider_trailing_fill = true;
-                for (_, f) in s.text_styles.iter_mut() { f.size += 1.5 }
-            });
+            style(&cc.egui_ctx);
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || watch(shared, ctx));
             Ok(Box::new(gui))
         }))
         .unwrap_or_else(|e| fail(&e.to_string()));
@@ -508,11 +778,11 @@ fn main() {
     unsafe { AttachConsole(u32::MAX) }; // ATTACH_PARENT_PROCESS, so CLI output shows in the terminal
     if cmd == "list" {
         for (i, m) in list.iter().enumerate() {
-            println!("{}: {} {} ({})", i + 1, m.brand, m.model, wstr(&m.dev.name));
+            println!("{}: {} {} ({}){}", i + 1, m.brand, m.model, wstr(&m.dev.name), if m.primary { " - main display" } else { "" });
         }
         return;
     }
-    if cmd != "set" && cmd != "reset" && cmd != "apply" { fail(USAGE) }
+    if !["set", "reset", "apply", "primary"].contains(&cmd.as_str()) { fail(USAGE) }
 
     let profile = (cmd == "apply").then(|| {
         let name = args.next().unwrap_or_else(|| fail(USAGE));
@@ -521,8 +791,13 @@ fn main() {
     let n: usize = arg(args.next(), 1, list.len().max(1), "display");
     let display = list.get(n - 1).map(|m| &m.dev).unwrap_or_else(|| fail("no displays found"));
     if let Some((name, v)) = profile {
-        apply_all(display, &v).unwrap_or_else(|e| fail(&e));
+        apply(display, &[0, 1, 2], &v).unwrap_or_else(|e| fail(&e));
         println!("display {n}: applied profile \"{name}\"");
+        return;
+    }
+    if cmd == "primary" {
+        set_primary(display).unwrap_or_else(|e| fail(&e));
+        println!("display {n} is now the main display");
         return;
     }
 
@@ -544,7 +819,7 @@ fn main() {
             }
         }
     }
-    apply(display, &channels, curve(b, c, g)).unwrap_or_else(|e| fail(e));
+    apply(display, &channels, &[[b, c, g]; 3]).unwrap_or_else(|e| fail(&e));
     println!("display {n}: brightness {b}%, contrast {c}%, gamma {g:.2}");
 }
 
@@ -586,13 +861,54 @@ fn windows_limit_matches_measurements() {
 }
 
 #[test]
-fn detects_reset_ramp_but_not_rounding() {
-    let mine = ramp_of(&[[60.0, 50.0, 1.4]; 3]);
-    let reset = ramp_of(&[DEFAULT; 3]);
-    assert!(ramp_differs(&mine, &reset));
+fn detects_reset_curve_but_not_rounding() {
+    let mine = curve(60.0, 50.0, 1.4);
+    assert!(curve_differs(&mine, &curve(50.0, 50.0, 1.0)));
     let mut rounded = mine;
-    rounded[1][100] = rounded[1][100].saturating_add(200); // driver rounding on read-back
-    assert!(!ramp_differs(&mine, &rounded));
+    rounded[100] = rounded[100].saturating_add(200); // driver rounding on read-back
+    assert!(!curve_differs(&mine, &rounded));
+}
+
+#[test]
+fn reads_slider_values_back_from_a_curve() {
+    for v in [DEFAULT, [60.0, 50.0, 1.4], [35.0, 70.0, 0.8], [70.0, 20.0, 1.0], [50.0, 50.0, 2.8], [55.5, 50.0, 1.2]] {
+        assert_eq!(fit(&curve(v[0], v[1], v[2])), Some(v));
+        if v[0].fract() != 0.0 { continue }
+        // drivers may only keep the top byte; what we read back must still look the same
+        let coarse = curve(v[0], v[1], v[2]).map(|y| y & 0xFF00);
+        let f = fit(&coarse).unwrap();
+        assert!(!curve_differs(&coarse, &curve(f[0], f[1], f[2])));
+    }
+    let wobbly: [u16; 256] = std::array::from_fn(|i| (i as f64 * 257.0 + 4000.0 * (i as f64 / 15.0).sin()).clamp(0.0, 65535.0) as u16);
+    assert_eq!(fit(&wobbly), None); // a calibration curve is not ours to guess at
+}
+
+#[test]
+fn all_channels_range_suits_every_channel() {
+    let vals = [[70.0, 50.0, 1.0], [50.0, 50.0, 1.0], [30.0, 50.0, 1.0]];
+    let (lo, hi) = shared_range(&vals, &[0, 1, 2], 2, 128).unwrap();
+    for v in vals { assert!(allowed([v[0], v[1], lo], 128) && allowed([v[0], v[1], hi], 128)) }
+}
+
+#[test]
+fn only_our_own_known_channels_are_kept() {
+    let mut l = Look { vals: [[60.0, 50.0, 1.0], DEFAULT, DEFAULT], known: [true, false, true], owned: false };
+    assert!(l.kept().is_empty());
+    l.owned = true;
+    assert_eq!(l.kept(), [0, 2]);
+    l.vals = [DEFAULT; 3];
+    assert!(l.kept().is_empty());
+}
+
+#[test]
+fn new_primary_moves_to_origin_and_keeps_the_arrangement() {
+    assert_eq!(layout_with_primary(&[(0, 0), (1920, -200), (-1280, 0)], 1), [(-1920, 200), (0, 0), (-3200, 200)]);
+}
+
+#[test]
+fn devmode_matches_the_windows_layout() {
+    assert_eq!(std::mem::size_of::<DevMode>(), 220);
+    assert_eq!((std::mem::offset_of!(DevMode, fields), std::mem::offset_of!(DevMode, x), std::mem::offset_of!(DevMode, width)), (72, 76, 172));
 }
 
 #[test]
