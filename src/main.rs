@@ -217,19 +217,94 @@ fn format_profiles(p: &[Profile]) -> String {
     }).collect()
 }
 
-fn load_profiles() -> Vec<Profile> {
-    // Fall back to the file from before the rename; the next save writes the new location.
-    let old = profiles_path().parent().unwrap().with_file_name("nvcolor").join("profiles.txt");
-    std::fs::read_to_string(profiles_path()).or_else(|_| std::fs::read_to_string(old))
-        .map(|s| parse_profiles(&s)).unwrap_or_default()
+/// The profiles file as found on disk. `source` is set when it exists but some of it couldn't be read.
+struct ProfileFile { profiles: Vec<Profile>, source: Option<std::path::PathBuf> }
+
+/// Err means the file is there but couldn't be opened, so nothing may be saved over it.
+fn read_profiles(paths: &[std::path::PathBuf]) -> Result<ProfileFile, String> {
+    for path in paths {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Couldn't read your saved profiles ({e}). Saving is off so they aren't overwritten. Reopen ColorTune to try again.")),
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim_start_matches('\u{feff}'); // Notepad may add a byte order mark
+        let profiles = parse_profiles(text);
+        let whole = std::str::from_utf8(&bytes).is_ok() && profiles.len() == text.lines().filter(|l| !l.trim().is_empty()).count();
+        return Ok(ProfileFile { profiles, source: (!whole).then(|| path.clone()) });
+    }
+    Ok(ProfileFile { profiles: vec![], source: None })
 }
 
-fn save_profiles(p: &[Profile]) -> Result<(), String> {
-    let path = profiles_path();
-    std::fs::create_dir_all(path.parent().unwrap())
-        .and_then(|_| std::fs::write(&path, format_profiles(p)))
-        .map_err(|e| format!("could not save profiles: {e}"))
+fn load_profiles() -> Result<ProfileFile, String> {
+    // Fall back to the file from before the rename; the next save writes the new location.
+    let old = profiles_path().parent().unwrap().with_file_name("nvcolor").join("profiles.txt");
+    read_profiles(&[profiles_path(), old])
 }
+
+/// Copies `path` into `dir` under a backup name that isn't taken yet.
+fn back_up(path: &std::path::Path, dir: &std::path::Path) -> std::io::Result<()> {
+    let to = (1..).map(|n| dir.join(format!("profiles.backup{n}.txt"))).find(|p| !p.exists()).unwrap();
+    std::fs::create_dir_all(dir)?;
+    std::fs::copy(path, to).map(|_| ())
+}
+
+/// Writes a new file and swaps it in, so a crash halfway can't leave a cut-off one.
+fn write_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let done = std::fs::File::create(&tmp)
+        .and_then(|mut f| { f.write_all(text.as_bytes())?; f.sync_all() })
+        .and_then(|_| std::fs::rename(&tmp, path));
+    if done.is_err() { let _ = std::fs::remove_file(&tmp); }
+    done
+}
+
+/// What was last applied to each display, by any ColorTune window or command. Lets a new window recognise
+/// its own colours, and an open one pick up commands instead of undoing them.
+type Applied = HashMap<String, Entry>;
+
+/// `stamp` makes applying the same settings again count as news.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Entry { stamp: u128, vals: Settings, known: [bool; 3] }
+
+fn applied_path() -> std::path::PathBuf { profiles_path().with_file_name("applied.txt") }
+
+/// One display per line: `id<TAB>stamp` and then brightness, contrast, gamma per channel, or `-` for a channel we don't know.
+fn format_applied(a: &Applied) -> String {
+    a.iter().map(|(id, e)| {
+        let ch = |ch: usize| if e.known[ch] { e.vals[ch].map(|x| x.to_string()).join(" ") } else { "-".into() };
+        format!("{id}\t{}\t{}\t{}\t{}\n", e.stamp, ch(0), ch(1), ch(2))
+    }).collect()
+}
+
+fn parse_applied(s: &str) -> Applied {
+    s.lines().filter_map(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() != 5 { return None }
+        let mut e = Entry { stamp: f[1].parse().ok()?, vals: [DEFAULT; 3], known: [false; 3] };
+        for ch in 0..3 {
+            if f[ch + 2] == "-" { continue }
+            let n: Vec<f64> = f[ch + 2].split(' ').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+            let v: [f64; 3] = n.try_into().ok()?;
+            if !(0..3).all(|k| (SLIDERS[k].0..=SLIDERS[k].1).contains(&v[k])) { return None }
+            (e.vals[ch], e.known[ch]) = (v, true);
+        }
+        Some((f[0].to_string(), e))
+    }).collect()
+}
+
+/// None if the file can't be read right now (e.g. another ColorTune is just replacing it).
+fn load_applied() -> Option<Applied> {
+    match std::fs::read_to_string(applied_path()) {
+        Ok(s) => Some(parse_applied(&s)),
+        Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then(HashMap::new),
+    }
+}
+
+fn save_applied(a: &Applied) -> std::io::Result<()> { write_file(&applied_path(), &format_applied(a)) }
 
 const ICM_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM";
 // (min, max, unit, decimals) for brightness, contrast, gamma
@@ -327,6 +402,21 @@ impl Look {
         Look { vals: found.map(|f| f.unwrap_or(DEFAULT)), known: found.map(|f| f.is_some()), owned: false }
     }
 
+    /// Like `read`, but if the display still shows what ColorTune last applied, it's ours again.
+    fn resume(d: &DisplayDevice, last: Option<&Entry>) -> Look {
+        match (last, current_ramp(d)) {
+            (Some(e), Some(ramp)) if e.shown_on(&ramp) => Look::from(e),
+            _ => Look::read(d),
+        }
+    }
+
+    fn from(e: &Entry) -> Look { Look { vals: e.vals, known: e.known, owned: true } }
+
+    fn entry(&self) -> Entry {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        Entry { stamp, vals: self.vals, known: self.known }
+    }
+
     /// Channels to put back if something else changes them.
     fn kept(&self) -> Vec<usize> {
         if !self.owned || self.vals == [DEFAULT; 3] { return vec![] } // at the defaults, leave the display alone
@@ -334,8 +424,45 @@ impl Look {
     }
 }
 
+impl Entry {
+    fn shown_on(&self, ramp: &Ramp) -> bool {
+        self.known.contains(&true)
+            && (0..3).all(|ch| !self.known[ch] || !curve_differs(&ramp[ch], &curve(self.vals[ch][0], self.vals[ch][1], self.vals[ch][2])))
+    }
+}
+
 /// Shared between the window and the watcher thread. Held while writing a ramp, so the two never race.
-struct Shared { keep: bool, displays: Vec<Monitor>, looks: HashMap<String, Look> }
+struct Shared {
+    keep: bool,
+    displays: Vec<Monitor>,
+    looks: HashMap<String, Look>,
+    applied: Applied, // applied.txt as we last saw or wrote it
+    dirty: Vec<String>, // displays changed in this window but not written there yet
+}
+
+impl Shared {
+    /// Take over what other ColorTune processes applied since last time. True if there was anything.
+    fn sync(&mut self, file: Applied) -> bool {
+        let mut news = false;
+        for (id, e) in &file {
+            if self.applied.get(id) == Some(e) { continue }
+            self.looks.insert(id.clone(), Look::from(e));
+            self.dirty.retain(|d| d != id); // theirs is newer
+            news = true;
+        }
+        self.applied = file;
+        news
+    }
+
+    /// Record this window's changes, so commands and the next window know about them.
+    fn flush(&mut self) {
+        if self.dirty.is_empty() { return }
+        for id in std::mem::take(&mut self.dirty) {
+            if let Some(l) = self.looks.get(&id) { self.applied.insert(id, l.entry()); }
+        }
+        let _ = save_applied(&self.applied); // only costs recognising these colours next time
+    }
+}
 
 /// Every second: notice plugged/unplugged displays, and put back colours that something else reset
 /// (games in exclusive fullscreen do that when they switch display mode).
@@ -349,6 +476,10 @@ fn watch(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
             s.displays = now;
             ctx.request_repaint();
         }
+        // Before restoring anything: a command's new colours are not a reset.
+        let Some(file) = load_applied() else { continue };
+        if s.sync(file) { ctx.request_repaint() }
+        s.flush();
         if !s.keep { continue }
         for m in &s.displays {
             let Some(look) = s.looks.get(&m.id) else { continue };
@@ -379,8 +510,11 @@ struct Gui {
     sel: usize,
     channel: usize, // index into CHANNELS
     profiles: Vec<Profile>,
+    unread: Option<std::path::PathBuf>, // profiles file with parts we couldn't read: back it up before saving
+    locked: Option<String>,             // why profiles can't be saved at all
     new_name: String,
     error: String,
+    show_error: bool, // new error: scroll up to it once
 }
 
 enum Action { Set(usize, f64), Reset, Load(usize), Save(String), Delete(usize), Lift(bool), MakePrimary }
@@ -474,8 +608,12 @@ impl Gui {
     /// Take over a new display list, reading the real colours of anything we haven't changed ourselves.
     fn adopt(&mut self, displays: Vec<Monitor>) {
         let selected = self.displays.get(self.sel).map(|m| m.id.clone());
+        let applied = self.shared.lock().unwrap().applied.clone();
         for m in &displays {
-            if !self.looks.get(&m.id).is_some_and(|l| l.owned) { self.looks.insert(m.id.clone(), Look::read(&m.dev)); }
+            if self.looks.get(&m.id).is_some_and(|l| l.owned) { continue }
+            let look = Look::resume(&m.dev, applied.get(&m.id));
+            self.looks.insert(m.id.clone(), look);
+            if look.owned { self.shared.lock().unwrap().looks.insert(m.id.clone(), look); }
         }
         self.sel = displays.iter().position(|m| Some(&m.id) == selected.as_ref())
             .or_else(|| displays.iter().position(|m| m.primary)).unwrap_or(0);
@@ -484,6 +622,19 @@ impl Gui {
 
     fn targets(&self) -> Vec<usize> {
         if self.channel == 0 { vec![0, 1, 2] } else { vec![self.channel - 1] }
+    }
+
+    /// The list only changes if the file did.
+    fn store_profiles(&mut self, p: Vec<Profile>) -> Result<(), String> {
+        if let Some(why) = &self.locked { return Err(why.clone()) }
+        let path = profiles_path();
+        if let Some(src) = &self.unread {
+            back_up(src, path.parent().unwrap()).map_err(|e| format!("Couldn't back up your profiles file, so nothing was saved: {e}"))?;
+            self.unread = None;
+        }
+        write_file(&path, &format_profiles(&p)).map_err(|e| format!("Couldn't save profiles: {e}"))?;
+        self.profiles = p;
+        Ok(())
     }
 
     fn perform(&mut self, action: Action) -> Result<(), String> {
@@ -499,16 +650,19 @@ impl Gui {
             Action::Reset => { look.vals = [DEFAULT; 3]; vec![0, 1, 2] }
             Action::Load(i) => { look.vals = self.profiles[i].1; vec![0, 1, 2] }
             Action::Save(name) => {
-                match self.profiles.iter_mut().find(|p| p.0 == name) {
+                let mut p = self.profiles.clone();
+                match p.iter_mut().find(|p| p.0 == name) {
                     Some(p) => p.1 = look.vals,
-                    None => self.profiles.push((name, look.vals)),
+                    None => p.push((name, look.vals)),
                 }
+                self.store_profiles(p)?;
                 self.new_name.clear();
-                return save_profiles(&self.profiles);
+                return Ok(());
             }
             Action::Delete(i) => {
-                self.profiles.remove(i);
-                return save_profiles(&self.profiles);
+                let mut p = self.profiles.clone();
+                p.remove(i);
+                return self.store_profiles(p);
             }
             Action::Lift(on) => return set_limit_lifted(on),
             Action::MakePrimary => {
@@ -522,8 +676,9 @@ impl Gui {
         apply(&m.dev, &channels, &look.vals)?;
         for &ch in &channels { look.known[ch] = true }
         look.owned = true;
-        self.looks.insert(m.id, look);
-        s.looks = self.looks.clone();
+        self.looks.insert(m.id.clone(), look);
+        s.looks.insert(m.id.clone(), look);
+        if !s.dirty.contains(&m.id) { s.dirty.push(m.id) } // the watcher writes it, so dragging a slider doesn't hit the disk every frame
         Ok(())
     }
 
@@ -642,13 +797,18 @@ impl Gui {
 
     fn profile_card(&mut self, ui: &mut Ui, act: &mut Option<Action>) {
         heading(ui, "Profiles");
-        ui.label(muted("Save this display's settings and apply them to any display."));
+        // A profile can't hold a curve the sliders can't express, and saving the defaults in its place would be wrong.
+        let savable = self.looks[&self.displays[self.sel].id].known == [true; 3];
+        ui.label(muted(if savable { "Save this display's settings and apply them to any display." } else {
+            "Can't save this display's colours yet: another program or a calibration profile set some of them. Move a slider with All selected to replace them."
+        }));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let edit = ui.add(egui::TextEdit::singleline(&mut self.new_name).hint_text("Profile name").desired_width(240.0).margin(Margin::symmetric(10, 6)));
             let name = self.new_name.trim().replace(['\t', '\n', '\r'], " ");
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.add_enabled(!name.is_empty(), Button::new("Save current")).clicked() || enter) && !name.is_empty() { *act = Some(Action::Save(name)) }
+            let can = savable && !name.is_empty();
+            if (ui.add_enabled(can, Button::new("Save current")).clicked() || enter) && can { *act = Some(Action::Save(name)) }
         });
         for (i, (name, _)) in self.profiles.iter().enumerate() {
             ui.add_space(2.0);
@@ -667,7 +827,11 @@ impl Gui {
 
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        let latest = self.shared.lock().unwrap().displays.clone();
+        let latest = {
+            let s = self.shared.lock().unwrap();
+            self.looks.extend(s.looks.iter().map(|(id, l)| (id.clone(), *l))); // includes what commands applied
+            s.displays.clone()
+        };
         if latest != self.displays { self.adopt(latest) }
 
         let mut act = None;
@@ -677,10 +841,11 @@ impl eframe::App for Gui {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     self.header(ui);
                     if !self.error.is_empty() {
-                        Frame::new().fill(Color32::from_rgb(66, 28, 32)).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                        let shown = Frame::new().fill(Color32::from_rgb(66, 28, 32)).corner_radius(8).inner_margin(10).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.colored_label(Color32::from_rgb(255, 176, 176), &self.error);
                         });
+                        if std::mem::take(&mut self.show_error) { shown.response.scroll_to_me(None) }
                     }
                     ui.add_space(6.0);
                     if self.displays.is_empty() {
@@ -698,6 +863,7 @@ impl eframe::App for Gui {
 
         if let Some(a) = act {
             self.error = self.perform(a).err().unwrap_or_default();
+            self.show_error = !self.error.is_empty();
             ui.ctx().request_repaint(); // the message is drawn at the top, so show it on the next frame
         }
         {
@@ -707,6 +873,12 @@ impl eframe::App for Gui {
         }
         // the elevated reg.exe finishes in the background; re-read the limit shortly after
         ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn on_exit(&mut self) {
+        let mut s = self.shared.lock().unwrap();
+        if let Some(file) = load_applied() { s.sync(file); }
+        s.flush();
     }
 }
 
@@ -754,10 +926,17 @@ fn main() {
     let list = displays();
 
     if cmd.is_empty() {
-        let shared = Arc::new(Mutex::new(Shared { keep: true, displays: list.clone(), looks: HashMap::new() }));
+        let shared = Arc::new(Mutex::new(Shared { keep: true, displays: list.clone(), looks: HashMap::new(), applied: load_applied().unwrap_or_default(), dirty: vec![] }));
+        let (profiles, unread, locked) = match load_profiles() {
+            Ok(f) => (f.profiles, f.source, None),
+            Err(e) => (vec![], None, Some(e)),
+        };
+        let error = locked.clone().or(unread.as_ref().map(|_| {
+            "Some of your saved profiles couldn't be read. The original file will be backed up before anything is saved over it.".to_string()
+        })).unwrap_or_default();
         let mut gui = Gui {
             keep: true, shared: shared.clone(), displays: vec![], looks: HashMap::new(), sel: 0, channel: 0,
-            profiles: load_profiles(), new_name: String::new(), error: String::new(),
+            profiles, unread, locked, new_name: String::new(), error, show_error: false,
         };
         gui.adopt(list);
         let opts = eframe::NativeOptions {
@@ -786,17 +965,19 @@ fn main() {
 
     let profile = (cmd == "apply").then(|| {
         let name = args.next().unwrap_or_else(|| fail(USAGE));
-        load_profiles().into_iter().find(|p| p.0 == name).unwrap_or_else(|| fail(&format!("no profile named \"{name}\"")))
+        let file = load_profiles().unwrap_or_else(|e| fail(&e));
+        let hint = if file.source.is_some() { " (part of the profiles file couldn't be read)" } else { "" };
+        file.profiles.into_iter().find(|p| p.0 == name).unwrap_or_else(|| fail(&format!("no profile named \"{name}\"{hint}")))
     });
     let n: usize = arg(args.next(), 1, list.len().max(1), "display");
-    let display = list.get(n - 1).map(|m| &m.dev).unwrap_or_else(|| fail("no displays found"));
+    let monitor = list.get(n - 1).unwrap_or_else(|| fail("no displays found"));
     if let Some((name, v)) = profile {
-        apply(display, &[0, 1, 2], &v).unwrap_or_else(|e| fail(&e));
+        apply_and_record(monitor, &[0, 1, 2], &v).unwrap_or_else(|e| fail(&e));
         println!("display {n}: applied profile \"{name}\"");
         return;
     }
     if cmd == "primary" {
-        set_primary(display).unwrap_or_else(|e| fail(&e));
+        set_primary(&monitor.dev).unwrap_or_else(|e| fail(&e));
         println!("display {n} is now the main display");
         return;
     }
@@ -819,8 +1000,20 @@ fn main() {
             }
         }
     }
-    apply(display, &channels, &[[b, c, g]; 3]).unwrap_or_else(|e| fail(&e));
+    apply_and_record(monitor, &channels, &[[b, c, g]; 3]).unwrap_or_else(|e| fail(&e));
     println!("display {n}: brightness {b}%, contrast {c}%, gamma {g:.2}");
+}
+
+/// `apply` for commands: also notes it in applied.txt, so an open window follows along instead of putting its own colours back.
+fn apply_and_record(m: &Monitor, channels: &[usize], v: &Settings) -> Result<(), String> {
+    let applied = load_applied();
+    let mut look = Look::resume(&m.dev, applied.as_ref().and_then(|a| a.get(&m.id))); // before writing: a read right after can be stale
+    apply(&m.dev, channels, v)?;
+    for &ch in channels { (look.vals[ch], look.known[ch]) = (v[ch], true) }
+    let mut applied = load_applied().or(applied).unwrap_or_default();
+    applied.insert(m.id.clone(), look.entry());
+    if let Err(e) = save_applied(&applied) { eprintln!("warning: an open ColorTune window may undo this, because applied.txt couldn't be written: {e}") }
+    Ok(())
 }
 
 fn arg<T: std::str::FromStr + PartialOrd + Copy>(v: Option<String>, lo: T, hi: T, what: &str) -> T {
@@ -919,4 +1112,75 @@ fn edid_name_and_brand() {
     assert_eq!(parse_edid(&e), Some(("AOC".into(), "27G1G4".into())));
     e[8..10].copy_from_slice(&((1u16 << 10) | (3 << 5) | 9).to_be_bytes()); // "ACI"
     assert_eq!(parse_edid(&e).unwrap().0, "ASUS");
+}
+
+#[cfg(test)]
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let d = env::temp_dir().join(format!("colortune-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn damaged_profiles_are_noticed_and_backed_up() {
+    let d = temp_dir("profiles");
+    let f = d.join("profiles.txt");
+    let read = || read_profiles(&[f.clone(), d.join("old.txt")]);
+    assert!(read().unwrap().source.is_none()); // no file yet is fine
+    let good = "Night\t40 55 0.9 45 50 1 30 50 1.2\n";
+
+    std::fs::write(&f, format!("\u{feff}{good}\n")).unwrap(); // BOM and blank line are harmless
+    let r = read().unwrap();
+    assert!(r.source.is_none() && r.profiles[0].0 == "Night");
+
+    std::fs::write(&f, format!("{good}broken\t1 2\n")).unwrap();
+    let r = read().unwrap();
+    assert_eq!((r.profiles.len(), r.source.as_ref()), (1, Some(&f)));
+
+    let ansi = [good.as_bytes(), b"Caf\xE9\t50 50 1 50 50 1 50 50 1\n"].concat();
+    std::fs::write(&f, &ansi).unwrap();
+    let r = read().unwrap();
+    assert_eq!((r.profiles.len(), r.source.as_ref()), (2, Some(&f)));
+    back_up(&f, &d).unwrap();
+    write_file(&f, good).unwrap();
+    back_up(&f, &d).unwrap(); // doesn't replace the first backup
+    assert_eq!(std::fs::read(d.join("profiles.backup1.txt")).unwrap(), ansi);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), good);
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3); // no temporary file left
+
+    std::fs::remove_file(&f).unwrap();
+    std::fs::create_dir(&f).unwrap(); // exists but can't be read
+    assert!(read().is_err());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn applied_colours_round_trip_and_are_recognised() {
+    let e = Entry { stamp: 7, vals: [[60.0, 50.0, 1.4], DEFAULT, [55.5, 50.0, 1.0]], known: [true, false, true] };
+    let a = Applied::from([(r"\\?\DISPLAY#AOC2704#5&1a2b".to_string(), e)]);
+    assert_eq!(parse_applied(&format_applied(&a)), a);
+    assert!(parse_applied("x\t1\t50 50 1\t50 50 9\t-\ny\t1\t-\nz").is_empty());
+
+    let mut ramp: Ramp = e.vals.map(|v| curve(v[0], v[1], v[2]));
+    ramp[1] = [0; 256]; // unknown channel: can't be compared, so doesn't count
+    assert!(e.shown_on(&ramp));
+    ramp[0] = curve(50.0, 50.0, 1.0);
+    assert!(!e.shown_on(&ramp));
+}
+
+#[test]
+fn window_follows_commands_but_not_old_news() {
+    let entry = |stamp, b| Entry { stamp, vals: [[b, 50.0, 1.0]; 3], known: [true; 3] };
+    let file = |e| Applied::from([("a".to_string(), e)]);
+    let mut s = Shared { keep: true, displays: vec![], looks: HashMap::new(), applied: file(entry(1, 60.0)), dirty: vec![] };
+    assert!(!s.sync(file(entry(1, 60.0))) && s.looks.is_empty()); // was there before the window opened
+
+    s.looks.insert("a".into(), Look::from(&entry(0, 40.0)));
+    s.dirty.push("a".into());
+    assert!(!s.sync(file(entry(1, 60.0))) && s.looks["a"].vals[0][0] == 40.0 && s.dirty.len() == 1); // our own unsaved change stays
+
+    assert!(s.sync(file(entry(2, 60.0))) && s.dirty.is_empty()); // same settings, applied again by a command
+    assert_eq!(s.looks["a"].vals[0][0], 60.0);
+    assert_eq!(s.looks["a"].kept(), [0, 1, 2]);
 }

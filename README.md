@@ -24,9 +24,9 @@ The exe is written to `target\release\colortune.exe`.
 
 **Restore Defaults** puts the selected display back to normal.
 
-**Keep applied** (on by default) checks every second and puts your settings back if something, such as a fullscreen game, resets them. It only works while ColorTune is open; minimised is fine.
+**Keep applied** (on by default) checks every second and puts your settings back if something, such as a fullscreen game, resets them. It only works while ColorTune is open; minimised is fine. If you close and reopen ColorTune, it carries on as long as the display still shows the colours it last applied.
 
-When ColorTune opens, the sliders start at the display's current colours. If another program or a calibration profile set colours the sliders can't match, the window says so, and moving a slider replaces them.
+When ColorTune opens, the sliders start at the display's current colours. If another program or a calibration profile set colours the sliders can't match, the window says so, and moving a slider replaces them. Until all three channels are replaced, those colours can't be saved as a profile.
 
 ## Command line
 
@@ -50,7 +50,7 @@ colortune apply <profile> <display>
 - With `--channel`, the other channels are left as they are.
 - `primary` makes that display the main one.
 - Profiles are created in the window, and their names are case-sensitive here.
-- Commands apply once. **Keep applied** is only available in the window.
+- Commands apply once. **Keep applied** is only available in the window, but an open window picks up what a command applied and keeps that.
 
 ## The Windows limit
 
@@ -61,6 +61,10 @@ Windows rejects colours that are too far from normal. The sliders stop at that p
 ## Profiles file
 
 Profiles are stored in `%APPDATA%\ColorTune\profiles.txt`, one per line: the name, a tab, then brightness, contrast and gamma for red, green and blue, separated by spaces.
+
+If part of the file can't be read, ColorTune says so and copies the original to `profiles.backup1.txt` (then `2`, and so on) in the same folder before saving over it.
+
+`applied.txt` in that folder records what ColorTune last applied to each display. It's safe to delete.
 
 ## Tests
 
