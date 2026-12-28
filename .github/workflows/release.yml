@@ -1,0 +1,62 @@
+# Pushing a tag like v0.4.1 tests and builds ColorTune on Windows, then publishes it as a release.
+# Changing this file, or running it by hand, does the same without publishing.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+    branches: ['**']
+    paths: ['.github/workflows/release.yml'] # only limits branches; tags always run
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
+            exit 1
+          fi
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Check that the exe starts
+        run: ./target/release/colortune.exe list
+      - uses: actions/upload-artifact@v7
+        with:
+          name: colortune
+          path: target/release/colortune.exe
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: colortune
+      - name: Publish
+        run: |
+          # checkout can drop an annotated tag's message, which holds the release notes
+          git fetch --force --depth=1 origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          gh release create "$GITHUB_REF_NAME" colortune.exe --verify-tag --title "ColorTune $GITHUB_REF_NAME" --notes-from-tag

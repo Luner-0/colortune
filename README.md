@@ -71,3 +71,14 @@ If part of the file can't be read, ColorTune says so and copies the original to 
 ```powershell
 cargo test
 ```
+
+## Releasing
+
+Set the new version in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and push both to `main`. Then push a tag for that version, with the release notes as its message:
+
+```powershell
+git tag -a v1.2.3 -m "New: what changed."
+git push origin v1.2.3
+```
+
+GitHub Actions tests and builds the exe on Windows and publishes the release. If the tag doesn't match `Cargo.toml` or a test fails, nothing is published.
