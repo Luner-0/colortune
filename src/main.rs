@@ -7,9 +7,13 @@ use eframe::egui::{
 };
 use std::{collections::HashMap, env, process::exit, ptr::{null, null_mut}, sync::{Arc, Mutex}, time::Duration};
 
+mod auto;
 mod icon;
 mod win;
+use auto::*;
 use win::*;
+
+const LICENCES: &str = include_str!("../THIRD-PARTY-LICENSES.txt");
 
 const HKLM: isize = 0x8000_0002u32 as i32 as isize;
 
@@ -20,6 +24,7 @@ const USAGE: &str = "usage:
   colortune reset <display>
   colortune primary <display>           (makes it the main display)
   colortune apply <profile> <display>   (profiles are saved from the window)
+  colortune licences                    (of the software ColorTune includes)
 defaults: brightness 50, contrast 50, gamma 1.00";
 
 /// `id` is the monitor's own interface path, so it still matches after a replug; `dev.name` (\\.\DISPLAY1) may not.
@@ -243,6 +248,17 @@ fn load_profiles() -> Result<ProfileFile, String> {
     read_profiles(&[profiles_path(), old])
 }
 
+fn settings_path() -> std::path::PathBuf { profiles_path().with_file_name("settings.txt") }
+
+/// None if there is no such file.
+fn read_file(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Copies `path` into `dir` under a backup name that isn't taken yet.
 fn back_up(path: &std::path::Path, dir: &std::path::Path) -> std::io::Result<()> {
     let to = (1..).map(|n| dir.join(format!("profiles.backup{n}.txt"))).find(|p| !p.exists()).unwrap();
@@ -389,7 +405,7 @@ fn current_ramp(display: &DisplayDevice) -> Option<Ramp> {
 }
 
 /// What ColorTune knows about one display's colours.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 struct Look {
     vals: Settings,
     known: [bool; 3], // false: this channel holds a curve the sliders can't express (e.g. a calibration profile)
@@ -432,8 +448,16 @@ impl Entry {
 }
 
 /// Shared between the window and the watcher thread. Held while writing a ramp, so the two never race.
+#[derive(Default)]
 struct Shared {
-    keep: bool,
+    config: Config,
+    profiles: Vec<Profile>,
+    games: Games,
+    hotkey_thread: u32,       // 0 until it runs
+    hotkeys_paused: bool,     // while the window waits for a new hotkey to be pressed
+    hotkeys_taken: Vec<Chord>, // ones Windows wouldn't give us
+    notice: Option<String>,   // problem for the window to show
+    closing: bool,
     displays: Vec<Monitor>,
     looks: HashMap<String, Look>,
     applied: Applied, // applied.txt as we last saw or wrote it
@@ -458,9 +482,81 @@ impl Shared {
     fn flush(&mut self) {
         if self.dirty.is_empty() { return }
         for id in std::mem::take(&mut self.dirty) {
-            if let Some(l) = self.looks.get(&id) { self.applied.insert(id, l.entry()); }
+            match self.looks.get(&id) {
+                Some(l) if l.owned => { self.applied.insert(id, l.entry()); }
+                _ => { self.applied.remove(&id); } // a game put someone else's colours back
+            }
         }
         let _ = save_applied(&self.applied); // only costs recognising these colours next time
+    }
+
+    fn remember(&mut self, id: &str, look: Look) {
+        self.looks.insert(id.into(), look);
+        if !self.dirty.iter().any(|d| d == id) { self.dirty.push(id.into()) } // the watcher writes it, so dragging a slider doesn't hit the disk every frame
+    }
+
+    /// Apply a whole profile to a display.
+    fn set(&mut self, m: &Monitor, vals: Settings) -> Result<(), String> {
+        apply(&m.dev, &[0, 1, 2], &vals)?;
+        self.remember(&m.id, Look { vals, known: [true; 3], owned: true });
+        Ok(())
+    }
+
+    fn profile(&self, name: &str) -> Option<Settings> { self.profiles.iter().find(|p| p.0 == name).map(|p| p.1) }
+
+    fn press(&mut self, h: &Hotkey) {
+        let Some(vals) = self.profile(&h.profile) else { return };
+        for m in self.displays.clone().iter().filter(|m| is_target(&h.on, m)) {
+            if let Err(e) = self.set(m, vals) { self.notice = Some(format!("{}: {e}", h.chord)) }
+        }
+    }
+
+    /// Whether our colours are what to go back to after a game. Not if another program, such as a calibration loader,
+    /// replaced them; but plain defaults on screen probably mean the game itself just reset them.
+    fn still_ours(&self, l: &Look, d: &DisplayDevice) -> bool {
+        (self.config.keep && !l.kept().is_empty())
+            || current_ramp(d).is_none_or(|r| l.entry().shown_on(&r) || r.iter().all(|c| !curve_differs(c, &curve(50.0, 50.0, 1.0))))
+    }
+
+    /// Apply the profiles of games that started, and put the old colours back for ones that closed.
+    /// True if anything changed.
+    fn play(&mut self, running: &std::collections::HashSet<String>) -> bool {
+        self.games.update(running, &self.config.games);
+        let mut news = false;
+        for m in self.displays.clone() {
+            let want = self.games.wanted(&self.config.games, &self.profiles, &m).cloned();
+            let was = self.games.active.get(&m.id).cloned();
+            if was.as_ref().map(|a| &a.rule) == want.as_ref() { continue }
+            let now = self.looks.get(&m.id).copied().filter(|l| l.owned && (was.is_some() || self.still_ours(l, &m.dev))).unwrap_or_else(|| Look::read(&m.dev));
+            // Colours picked by hand during the game stay.
+            let untouched = was.filter(|a| now.known == [true; 3] && now.vals == a.set);
+            news = true;
+            let Some(rule) = want else {
+                if let Some(a) = untouched {
+                    if apply_curves(&m.dev, &a.undo()).is_err() { continue } // display busy? try again next second
+                    self.remember(&m.id, a.before);
+                }
+                self.games.active.remove(&m.id);
+                continue;
+            };
+            let vals = self.profile(&rule.profile).unwrap_or([DEFAULT; 3]);
+            let limit = gamma_limit();
+            let blocked = !vals.iter().all(|v| allowed(*v, limit));
+            if blocked {
+                self.notice = Some(format!("Windows blocked \"{}\" for {} because it's too far from normal colours. Remove the Windows limit to use it.", rule.profile, rule.exe));
+            }
+            let (before, ramp) = untouched.map_or_else(|| (now, current_ramp(&m.dev)), |a| (a.before, a.ramp));
+            if !blocked && self.set(&m, vals).is_err() { continue } // a starting game may be switching the display's mode: try again next second
+            self.games.active.insert(m.id.clone(), Active { rule, before, ramp, set: if blocked { now.vals } else { vals } });
+        }
+        // Unplugged during the game: have the old colours ready for when it's back.
+        let gone: Vec<String> = self.games.active.iter()
+            .filter(|(id, a)| !running.contains(&a.rule.exe) && !self.displays.iter().any(|m| m.id == **id)).map(|(id, _)| id.clone()).collect();
+        for id in gone {
+            let a = self.games.active.remove(&id).unwrap();
+            if self.looks.get(&id).is_some_and(|l| l.vals == a.set) { self.remember(&id, a.before) }
+        }
+        news
     }
 }
 
@@ -471,7 +567,9 @@ fn watch(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let now = displays();
+        let running = running();
         let mut s = shared.lock().unwrap();
+        if s.closing { return }
         if s.displays != now {
             s.displays = now;
             ctx.request_repaint();
@@ -479,9 +577,11 @@ fn watch(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
         // Before restoring anything: a command's new colours are not a reset.
         let Some(file) = load_applied() else { continue };
         if s.sync(file) { ctx.request_repaint() }
+        if running.is_some_and(|r| s.play(&r)) { ctx.request_repaint() }
         s.flush();
-        if !s.keep { continue }
         for m in &s.displays {
+            // Games often reset the colours a moment after starting, so a game's profile is always kept.
+            if !s.config.keep && !s.games.active.contains_key(&m.id) { continue }
             let Some(look) = s.looks.get(&m.id) else { continue };
             let kept = look.kept();
             if kept.is_empty() { continue }
@@ -490,6 +590,37 @@ fn watch(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
             });
             if changed { let _ = apply(&m.dev, &kept, &look.vals); } // rejected? try again next second
         }
+    }
+}
+
+/// Hotkeys belong to the thread that registers them, and arrive there as messages.
+fn listen(shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
+    const RELOAD: u32 = 0x8000; // WM_APP
+    let mut msg: Msg = unsafe { std::mem::zeroed() };
+    unsafe { PeekMessageW(&mut msg, 0, 0, 0, 0) }; // creates this thread's message queue
+    loop {
+        let hotkeys = {
+            let mut s = shared.lock().unwrap();
+            s.hotkey_thread = unsafe { GetCurrentThreadId() }; // before reading the list, so no later change is missed
+            let list = if s.hotkeys_paused { vec![] } else { s.config.hotkeys.clone() };
+            s.hotkeys_taken.clear();
+            for (i, h) in list.iter().enumerate() {
+                let ok = unsafe { RegisterHotKey(0, i as i32, h.chord.mods | 0x4000, h.chord.vk) }; // MOD_NOREPEAT
+                if ok == 0 { s.hotkeys_taken.push(h.chord) }
+            }
+            list
+        };
+        ctx.request_repaint();
+        loop {
+            if unsafe { GetMessageW(&mut msg, 0, 0, 0) } <= 0 { return }
+            if msg.message == RELOAD { break }
+            let mut s = shared.lock().unwrap();
+            if msg.message == 0x312 && !s.closing { // WM_HOTKEY
+                if let Some(h) = hotkeys.get(msg.wparam) { s.press(h) }
+                ctx.request_repaint();
+            }
+        }
+        for i in 0..hotkeys.len() { unsafe { UnregisterHotKey(0, i as i32) }; }
     }
 }
 
@@ -503,7 +634,12 @@ const ACCENT: Color32 = Color32::from_rgb(98, 148, 255);
 const RGB: [Color32; 3] = [Color32::from_rgb(255, 96, 96), Color32::from_rgb(76, 214, 122), Color32::from_rgb(98, 148, 255)];
 
 struct Gui {
-    keep: bool,
+    config: Config,
+    config_locked: Option<String>, // why settings can't be saved
+    undo: Option<Undo>,
+    capture: Capture,
+    new_game: Game,
+    show_licences: bool,
     shared: Arc<Mutex<Shared>>,
     displays: Vec<Monitor>,
     looks: HashMap<String, Look>, // by monitor id; kept while unplugged so a replug gets its colours back
@@ -517,7 +653,49 @@ struct Gui {
     show_error: bool, // new error: scroll up to it once
 }
 
-enum Action { Set(usize, f64), Reset, Load(usize), Save(String), Delete(usize), Lift(bool), MakePrimary }
+enum Action { Set(usize, f64), Reset, Load(usize), Save(String), Delete(usize), Undo, Configure(Config), Capture(String), Lift(bool), MakePrimary }
+
+/// The last profile that was deleted or saved over, and what pointed at it.
+struct Undo { at: usize, old: Profile, deleted: bool, hotkeys: Vec<Hotkey>, games: Vec<Game> }
+
+impl Undo {
+    fn run(self, profiles: &mut Vec<Profile>, config: &mut Config) {
+        match profiles.iter_mut().find(|p| p.0 == self.old.0) {
+            Some(p) => p.1 = self.old.1,
+            None => profiles.insert(self.at.min(profiles.len()), self.old),
+        }
+        for h in self.hotkeys { if !config.hotkeys.iter().any(|x| x.chord == h.chord) { config.hotkeys.push(h) } }
+        for g in self.games { if !config.games.iter().any(|x| x.exe == g.exe && x.on == g.on) { config.games.push(g) } }
+    }
+}
+
+/// Waiting for the user to press a new hotkey. `Release`: got it, but don't react to it until the key is up.
+enum Capture { Off, Press(String), Release(u32) }
+
+fn target_name(on: &str, displays: &[Monitor]) -> String {
+    match on {
+        ALL => "All displays".into(),
+        MAIN => "Main display".into(),
+        id => displays.iter().position(|m| m.id == id).map_or("Unplugged display".into(), |i| format!("Display {}", i + 1)),
+    }
+}
+
+/// Which display(s) a hotkey or game changes. Nothing to choose with a single one.
+fn target_picker(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, on: &mut String, displays: &[Monitor]) {
+    if displays.len() < 2 && (on == ALL || on == MAIN) { return }
+    egui::ComboBox::from_id_salt(salt).width(130.0).selected_text(target_name(on, displays)).show_ui(ui, |ui| {
+        for t in [ALL, MAIN].into_iter().chain(displays.iter().map(|m| m.id.as_str())) {
+            ui.selectable_value(on, t.to_string(), target_name(t, displays));
+        }
+    });
+}
+
+fn profile_picker(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, name: &mut String, profiles: &[Profile]) {
+    let shown = if name.is_empty() { "Choose a profile" } else { name.as_str() };
+    egui::ComboBox::from_id_salt(salt).width(150.0).truncate().selected_text(shown.to_string()).show_ui(ui, |ui| {
+        for (p, _) in profiles { ui.selectable_value(name, p.clone(), p); }
+    });
+}
 
 fn semibold(size: f32) -> FontId { FontId::new(size, FontFamily::Name("semibold".into())) }
 fn muted(t: impl Into<String>) -> RichText { RichText::new(t).color(MUTED).size(13.0) }
@@ -634,6 +812,54 @@ impl Gui {
         }
         write_file(&path, &format_profiles(&p)).map_err(|e| format!("Couldn't save profiles: {e}"))?;
         self.profiles = p;
+        self.publish();
+        Ok(())
+    }
+
+    /// Unlike profiles, settings take effect for now even if they can't be saved.
+    fn store_config(&mut self, c: Config) -> Result<(), String> {
+        self.config = c;
+        self.publish();
+        if let Some(why) = &self.config_locked { return Err(why.clone()) }
+        write_file(&settings_path(), &format_config(&self.config)).map_err(|e| format!("Couldn't save settings: {e}"))
+    }
+
+    /// Hand the current profiles, hotkeys and games to the background threads.
+    fn publish(&self) {
+        let mut s = self.shared.lock().unwrap();
+        s.config.clone_from(&self.config);
+        s.profiles.clone_from(&self.profiles);
+        s.hotkeys_paused = !matches!(self.capture, Capture::Off);
+        if s.hotkey_thread != 0 { unsafe { PostThreadMessageW(s.hotkey_thread, 0x8000, 0, 0) }; }
+    }
+
+    /// Runs every frame while waiting for a hotkey.
+    fn capture_hotkey(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        match &self.capture {
+            Capture::Off => return Ok(()),
+            Capture::Release(vk) => if !key_down(*vk) { self.capture = Capture::Off; self.publish() },
+            Capture::Press(profile) => {
+                if ctx.input(|i| !i.focused || i.key_pressed(egui::Key::Escape)) {
+                    self.capture = Capture::Off;
+                    self.publish();
+                } else if let Some(chord) = pressed_chord() {
+                    let profile = profile.clone();
+                    self.capture = Capture::Release(chord.vk);
+                    ctx.request_repaint();
+                    chord.check()?;
+                    if let Some(h) = self.config.hotkeys.iter().find(|h| h.chord == chord && h.profile != profile) {
+                        return Err(format!("{chord} is already the hotkey for \"{}\".", h.profile));
+                    }
+                    let mut c = self.config.clone();
+                    match c.hotkeys.iter_mut().find(|h| h.profile == profile) {
+                        Some(h) => h.chord = chord,
+                        None => c.hotkeys.push(Hotkey { chord, on: ALL.into(), profile }),
+                    }
+                    return self.store_config(c);
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(15));
         Ok(())
     }
 
@@ -651,18 +877,43 @@ impl Gui {
             Action::Load(i) => { look.vals = self.profiles[i].1; vec![0, 1, 2] }
             Action::Save(name) => {
                 let mut p = self.profiles.clone();
-                match p.iter_mut().find(|p| p.0 == name) {
-                    Some(p) => p.1 = look.vals,
+                let mut undo = None;
+                match p.iter().position(|p| p.0 == name) {
+                    Some(at) => {
+                        let old = std::mem::replace(&mut p[at], (name, look.vals));
+                        undo = Some(Undo { at, old, deleted: false, hotkeys: vec![], games: vec![] });
+                    }
                     None => p.push((name, look.vals)),
                 }
                 self.store_profiles(p)?;
+                self.undo = undo;
                 self.new_name.clear();
                 return Ok(());
             }
             Action::Delete(i) => {
                 let mut p = self.profiles.clone();
-                p.remove(i);
-                return self.store_profiles(p);
+                let old = p.remove(i);
+                self.store_profiles(p)?;
+                let mut c = self.config.clone();
+                let (hotkeys, rest) = c.hotkeys.into_iter().partition(|h| h.profile == old.0);
+                c.hotkeys = rest;
+                let (games, rest) = c.games.into_iter().partition(|g| g.profile == old.0);
+                c.games = rest;
+                self.undo = Some(Undo { at: i, old, deleted: true, hotkeys, games });
+                return if c == self.config { Ok(()) } else { self.store_config(c) };
+            }
+            Action::Undo => {
+                let Some(undo) = self.undo.take() else { return Ok(()) };
+                let (mut p, mut c) = (self.profiles.clone(), self.config.clone());
+                undo.run(&mut p, &mut c);
+                self.store_profiles(p)?;
+                return if c == self.config { Ok(()) } else { self.store_config(c) };
+            }
+            Action::Configure(c) => return self.store_config(c),
+            Action::Capture(profile) => {
+                self.capture = Capture::Press(profile);
+                self.publish();
+                return Ok(());
             }
             Action::Lift(on) => return set_limit_lifted(on),
             Action::MakePrimary => {
@@ -677,17 +928,18 @@ impl Gui {
         for &ch in &channels { look.known[ch] = true }
         look.owned = true;
         self.looks.insert(m.id.clone(), look);
-        s.looks.insert(m.id.clone(), look);
-        if !s.dirty.contains(&m.id) { s.dirty.push(m.id) } // the watcher writes it, so dragging a slider doesn't hit the disk every frame
+        s.remember(&m.id, look);
         Ok(())
     }
 
-    fn header(&mut self, ui: &mut Ui) {
+    fn header(&mut self, ui: &mut Ui, act: &mut Option<Action>) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("ColorTune").font(semibold(26.0)).color(Color32::WHITE));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                toggle(ui, &mut self.keep, "Keep applied")
+                let mut keep = self.config.keep;
+                toggle(ui, &mut keep, "Keep applied")
                     .on_hover_text("Puts your settings back if a fullscreen game resets them. Works while ColorTune is open (minimised is fine).");
+                if keep != self.config.keep { *act = Some(Action::Configure(Config { keep, ..self.config.clone() })) }
             });
         });
     }
@@ -810,36 +1062,147 @@ impl Gui {
             let can = savable && !name.is_empty();
             if (ui.add_enabled(can, Button::new("Save current")).clicked() || enter) && can { *act = Some(Action::Save(name)) }
         });
+        let taken = self.shared.lock().unwrap().hotkeys_taken.clone();
+        // In the deleted row's place, so a double click on Delete can't hit the next profile too.
+        let undo_at = self.undo.as_ref().map(|u| (u.at + !u.deleted as usize).min(self.profiles.len()));
         for (i, (name, _)) in self.profiles.iter().enumerate() {
+            if undo_at == Some(i) { self.undo_bar(ui, act) }
+            let hotkey = self.config.hotkeys.iter().position(|h| h.profile == *name);
+            let waiting = matches!(&self.capture, Capture::Press(p) if p == name);
             ui.add_space(2.0);
             Frame::new().fill(BG).corner_radius(8).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Delete").clicked() { *act = Some(Action::Delete(i)) }
                         if ui.button("Apply").clicked() { *act = Some(Action::Load(i)) }
+                        if hotkey.is_none() {
+                            let text = if waiting { "Press keys (Esc cancels)" } else { "Set hotkey" };
+                            if ui.button(text).on_hover_text("Applies this profile from anywhere, while ColorTune is open (minimised is fine).").clicked() && !waiting {
+                                *act = Some(Action::Capture(name.clone()));
+                            }
+                        }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(name).color(TEXT)).truncate()));
+                    });
+                });
+                let Some(h) = hotkey else { return };
+                let mut c = self.config.clone();
+                ui.horizontal(|ui| {
+                    ui.label(muted("Hotkey"));
+                    let text = if waiting { "Press keys (Esc cancels)".into() } else { c.hotkeys[h].chord.to_string() };
+                    if ui.button(text).on_hover_text("Click to change").clicked() && !waiting { *act = Some(Action::Capture(name.clone())) }
+                    target_picker(ui, ("hotkey", i), &mut c.hotkeys[h].on, &self.displays);
+                    if ui.button("Remove").clicked() { c.hotkeys.remove(h); }
+                });
+                if taken.contains(&self.config.hotkeys[h].chord) {
+                    ui.label(RichText::new("Another program already uses this hotkey, so it won't work here. Choose a different one.").color(RGB[0]).size(13.0));
+                }
+                if c != self.config { *act = Some(Action::Configure(c)) }
+            });
+        }
+        if undo_at == Some(self.profiles.len()) { self.undo_bar(ui, act) }
+    }
+
+    fn undo_bar(&self, ui: &mut Ui, act: &mut Option<Action>) {
+        let Some(u) = &self.undo else { return };
+        ui.add_space(2.0);
+        Frame::new().fill(ACCENT.gamma_multiply(0.14)).corner_radius(8).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Undo").clicked() { *act = Some(Action::Undo) }
+                    let text = if u.deleted { format!("Deleted \"{}\"", u.old.0) } else { format!("Replaced the colours in \"{}\"", u.old.0) };
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(text).color(TEXT)).truncate()));
+                });
+            });
+        });
+    }
+
+    fn game_card(&mut self, ui: &mut Ui, act: &mut Option<Action>) {
+        heading(ui, "Games");
+        if self.profiles.is_empty() {
+            ui.label(muted("Save a profile first. Then ColorTune can apply it whenever a game is running."));
+            return;
+        }
+        ui.label(muted("Applies a profile when a game starts, and brings the old colours back when it closes. Works while ColorTune is open (minimised is fine)."));
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.new_game.exe).hint_text("game.exe").desired_width(150.0).margin(Margin::symmetric(10, 6)));
+            ui.menu_button("Running apps", |ui| {
+                ui.set_min_width(240.0);
+                let apps = windowed_apps();
+                if apps.is_empty() { ui.label(muted("Start the game, then look here again.")); }
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| for a in apps {
+                    if ui.button(&a).clicked() { self.new_game.exe = a; ui.close() }
+                });
+            });
+            if !self.profiles.iter().any(|p| p.0 == self.new_game.profile) { self.new_game.profile.clear() } // deleted meanwhile
+            profile_picker(ui, "new game profile", &mut self.new_game.profile, &self.profiles);
+            target_picker(ui, "new game display", &mut self.new_game.on, &self.displays);
+            let exe = exe_name(&self.new_game.exe);
+            if ui.add_enabled(exe.is_some() && !self.new_game.profile.is_empty(), Button::new("Add")).clicked() {
+                let new = Game { exe: exe.unwrap(), ..self.new_game.clone() };
+                self.new_game.exe.clear();
+                let mut c = self.config.clone();
+                match c.games.iter_mut().find(|g| g.exe == new.exe && g.on == new.on) {
+                    Some(g) => *g = new, // one profile per game and display
+                    None => c.games.push(new),
+                }
+                *act = Some(Action::Configure(c));
+            }
+        });
+        let active: Vec<Game> = self.shared.lock().unwrap().games.active.values().map(|a| a.rule.clone()).collect();
+        let mut c = self.config.clone();
+        let mut remove = None;
+        for (i, g) in c.games.iter_mut().enumerate() {
+            let on = active.contains(g);
+            ui.add_space(2.0);
+            Frame::new().fill(BG).corner_radius(8).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Remove").clicked() { remove = Some(i) }
+                        target_picker(ui, ("game display", i), &mut g.on, &self.displays);
+                        profile_picker(ui, ("game profile", i), &mut g.profile, &self.profiles);
+                        if on { ui.label(RichText::new("Active").color(RGB[1]).size(13.0)); }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(RichText::new(&g.exe).color(TEXT)).truncate()));
                     });
                 });
             });
         }
+        if let Some(i) = remove { c.games.remove(i); }
+        if c != self.config { *act = Some(Action::Configure(c)) }
+    }
+
+    fn licences(&mut self, ctx: &egui::Context) {
+        let lines: Vec<&str> = LICENCES.lines().collect();
+        egui::Window::new("Licences").open(&mut self.show_licences).collapsible(false).default_size([620.0, 480.0]).show(ctx, |ui| {
+            ui.label(muted("Software included in ColorTune. In a terminal, \"colortune licences\" prints the same text."));
+            ui.add_space(6.0);
+            let font = FontId::monospace(12.0);
+            let height = ui.fonts_mut(|f| f.row_height(&font));
+            egui::ScrollArea::both().auto_shrink(false).show_rows(ui, height, lines.len(), |ui, rows| {
+                for l in &lines[rows] { ui.add(egui::Label::new(RichText::new(*l).font(font.clone())).extend()); }
+            });
+        });
     }
 }
 
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let latest = {
-            let s = self.shared.lock().unwrap();
-            self.looks.extend(s.looks.iter().map(|(id, l)| (id.clone(), *l))); // includes what commands applied
+            let mut s = self.shared.lock().unwrap();
+            self.looks.extend(s.looks.iter().map(|(id, l)| (id.clone(), *l))); // includes what commands, hotkeys and games applied
+            s.looks.retain(|_, l| l.owned); // the rest was only to tell us a game closed
+            if let Some(e) = s.notice.take() { (self.error, self.show_error) = (e, true) }
             s.displays.clone()
         };
         if latest != self.displays { self.adopt(latest) }
+        if let Err(e) = self.capture_hotkey(ui.ctx()) { (self.error, self.show_error) = (e, true) }
 
         let mut act = None;
         egui::CentralPanel::default().frame(Frame::new().fill(BG)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 Frame::new().inner_margin(20).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    self.header(ui);
+                    self.header(ui, &mut act);
                     if !self.error.is_empty() {
                         let shown = Frame::new().fill(Color32::from_rgb(66, 28, 32)).corner_radius(8).inner_margin(10).show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -857,9 +1220,18 @@ impl eframe::App for Gui {
                     card(ui, |ui| self.colour_card(ui, &mut act));
                     ui.add_space(6.0);
                     card(ui, |ui| self.profile_card(ui, &mut act));
+                    ui.add_space(6.0);
+                    card(ui, |ui| self.game_card(ui, &mut act));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(muted(concat!("ColorTune ", env!("CARGO_PKG_VERSION"))));
+                        if ui.link(muted("Licences")).clicked() { self.show_licences = true }
+                    });
                 });
             });
         });
+
+        if self.show_licences { self.licences(ui.ctx()) }
 
         if let Some(a) = act {
             self.error = self.perform(a).err().unwrap_or_default();
@@ -868,7 +1240,6 @@ impl eframe::App for Gui {
         }
         {
             let mut s = self.shared.lock().unwrap();
-            s.keep = self.keep;
             s.displays.clone_from(&self.displays);
         }
         // the elevated reg.exe finishes in the background; re-read the limit shortly after
@@ -878,6 +1249,8 @@ impl eframe::App for Gui {
     fn on_exit(&mut self) {
         let mut s = self.shared.lock().unwrap();
         if let Some(file) = load_applied() { s.sync(file); }
+        s.closing = true; // the background threads must not change anything any more
+        s.play(&Default::default()); // nobody would put the colours back when the game closes later
         s.flush();
     }
 }
@@ -895,6 +1268,8 @@ fn style(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+
+    ctx.set_theme(egui::Theme::Dark); // or Windows' light mode swaps in egui's light widgets on our dark background
 
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
@@ -926,18 +1301,26 @@ fn main() {
     let list = displays();
 
     if cmd.is_empty() {
-        let shared = Arc::new(Mutex::new(Shared { keep: true, displays: list.clone(), looks: HashMap::new(), applied: load_applied().unwrap_or_default(), dirty: vec![] }));
+        if already_open() { return }
+        let (config, config_locked) = match load_config(&settings_path()) {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(e)),
+        };
+        let shared = Arc::new(Mutex::new(Shared { displays: list.clone(), applied: load_applied().unwrap_or_default(), ..Default::default() }));
         let (profiles, unread, locked) = match load_profiles() {
             Ok(f) => (f.profiles, f.source, None),
             Err(e) => (vec![], None, Some(e)),
         };
         let error = locked.clone().or(unread.as_ref().map(|_| {
             "Some of your saved profiles couldn't be read. The original file will be backed up before anything is saved over it.".to_string()
-        })).unwrap_or_default();
+        })).or(config_locked.clone()).unwrap_or_default();
         let mut gui = Gui {
-            keep: true, shared: shared.clone(), displays: vec![], looks: HashMap::new(), sel: 0, channel: 0,
+            config, config_locked, undo: None, capture: Capture::Off, show_licences: false,
+            new_game: Game { exe: String::new(), on: MAIN.into(), profile: String::new() },
+            shared: shared.clone(), displays: vec![], looks: HashMap::new(), sel: 0, channel: 0,
             profiles, unread, locked, new_name: String::new(), error, show_error: false,
         };
+        gui.publish();
         gui.adopt(list);
         let opts = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 800.0]).with_min_inner_size([480.0, 420.0])
@@ -947,7 +1330,9 @@ fn main() {
         eframe::run_native("ColorTune", opts, Box::new(|cc| {
             style(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
+            let (shared2, ctx2) = (shared.clone(), ctx.clone());
             std::thread::spawn(move || watch(shared, ctx));
+            std::thread::spawn(move || listen(shared2, ctx2));
             Ok(Box::new(gui))
         }))
         .unwrap_or_else(|e| fail(&e.to_string()));
@@ -959,6 +1344,11 @@ fn main() {
         for (i, m) in list.iter().enumerate() {
             println!("{}: {} {} ({}){}", i + 1, m.brand, m.model, wstr(&m.dev.name), if m.primary { " - main display" } else { "" });
         }
+        return;
+    }
+    if cmd == "licences" {
+        use std::io::Write;
+        let _ = std::io::stdout().write_all(LICENCES.as_bytes()); // println would panic if piped into something that stops reading
         return;
     }
     if !["set", "reset", "apply", "primary"].contains(&cmd.as_str()) { fail(USAGE) }
@@ -1173,7 +1563,7 @@ fn applied_colours_round_trip_and_are_recognised() {
 fn window_follows_commands_but_not_old_news() {
     let entry = |stamp, b| Entry { stamp, vals: [[b, 50.0, 1.0]; 3], known: [true; 3] };
     let file = |e| Applied::from([("a".to_string(), e)]);
-    let mut s = Shared { keep: true, displays: vec![], looks: HashMap::new(), applied: file(entry(1, 60.0)), dirty: vec![] };
+    let mut s = Shared { applied: file(entry(1, 60.0)), ..Default::default() };
     assert!(!s.sync(file(entry(1, 60.0))) && s.looks.is_empty()); // was there before the window opened
 
     s.looks.insert("a".into(), Look::from(&entry(0, 40.0)));
@@ -1183,4 +1573,22 @@ fn window_follows_commands_but_not_old_news() {
     assert!(s.sync(file(entry(2, 60.0))) && s.dirty.is_empty()); // same settings, applied again by a command
     assert_eq!(s.looks["a"].vals[0][0], 60.0);
     assert_eq!(s.looks["a"].kept(), [0, 1, 2]);
+}
+
+#[test]
+fn undo_brings_back_a_profile_and_what_used_it() {
+    let p = |n: &str, b: f64| (n.to_string(), [[b, 50.0, 1.0]; 3]);
+    let hotkey = |keys, n: &str| Hotkey { chord: Chord::parse(keys).unwrap(), on: ALL.into(), profile: n.into() };
+    let game = Game { exe: "cs2.exe".into(), on: MAIN.into(), profile: "B".into() };
+    let undo = || Undo { at: 1, old: p("B", 60.0), deleted: true, hotkeys: vec![hotkey("F6", "B")], games: vec![game.clone()] };
+
+    let (mut profiles, mut c) = (vec![p("A", 50.0), p("C", 40.0)], Config { keep: false, ..Default::default() });
+    undo().run(&mut profiles, &mut c);
+    assert_eq!(profiles, [p("A", 50.0), p("B", 60.0), p("C", 40.0)]);
+    assert!(!c.keep && c.hotkeys == [hotkey("F6", "B")] && c.games == [game.clone()]);
+
+    // saved over, and the hotkey was given to another profile since
+    let (mut profiles, mut c) = (vec![p("B", 10.0)], Config { hotkeys: vec![hotkey("F6", "A")], ..Default::default() });
+    undo().run(&mut profiles, &mut c);
+    assert!(profiles == [p("B", 60.0)] && c.hotkeys == [hotkey("F6", "A")]);
 }
