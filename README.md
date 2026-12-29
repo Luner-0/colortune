@@ -93,7 +93,9 @@ If part of the file can't be read, ColorTune says so and copies the original to 
 cargo test
 ```
 
-## Licences of included software
+## Licence
+
+ColorTune is free to use, change and share under the [MIT licence](LICENSE).
 
 [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) lists the libraries and fonts in the exe with their licence texts. The exe contains it too: click **Licences** at the bottom of the window, or run `colortune licences`.
 
