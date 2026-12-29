@@ -30,6 +30,10 @@ jobs:
             exit 1
           fi
       - run: rustup update stable --no-self-update && rustup default stable
+      - name: Check that the licence texts match the dependencies
+        run: |
+          python tools/licenses.py
+          git diff --exit-code --stat THIRD-PARTY-LICENSES.txt || { echo "::error::Run python tools/licenses.py and commit the result"; exit 1; }
       - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Check that the exe starts
